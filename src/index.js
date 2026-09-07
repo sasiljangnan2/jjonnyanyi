@@ -12,6 +12,7 @@ const {
   REST,
   Routes,
   SlashCommandBuilder,
+  PermissionFlagsBits,
 } = require("discord.js");
 
 const {
@@ -35,6 +36,7 @@ const randomRoleId = (process.env.RANDOM_ROLE_ID || "").trim();
 const randomRoleChancePercent = Number(process.env.RANDOM_ROLE_CHANCE_PERCENT || 10);
 const loseRoleId = (process.env.LOSE_ROLE_ID || "").trim();
 const loseRoleChancePercent = Number(process.env.LOSE_ROLE_CHANCE_PERCENT || 10);
+const punishmentRoleDurationMs = 5 * 60 * 1000;
 const rouletteUsagePath = path.join(__dirname, "..", "roulette_usage.json");
 const rouletteDailyLimit = Number(process.env.ROULETTE_DAILY_LIMIT || 3);
 const rouletteRemovalTimers = new Map();
@@ -149,6 +151,17 @@ const commands = [
       option
         .setName("대상")
         .setDescription("당첨 권한을 제거할 대상을 골라라냥")
+        .setRequired(true)
+    )
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName("응징")
+    .setDescription("대상에게 꽝 역할을 5분 주고 최근 메시지 5개를 지운다냥")
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addUserOption((option) =>
+      option
+        .setName("대상")
+        .setDescription("응징할 대상을 골라라냥")
         .setRequired(true)
     )
     .toJSON(),
@@ -1123,6 +1136,46 @@ function scheduleRouletteRoleRemoval(guildId, userId, roleId, delayMs = roulette
   rouletteRemovalTimers.set(timerKey, timer);
 }
 
+async function deleteRecentMessagesByUser(channel, userId, limit = 5) {
+  if (!channel?.isTextBased() || !channel.messages) {
+    return { deletedCount: 0, failedCount: 0 };
+  }
+
+  const targets = [];
+  let before;
+
+  // 다른 대화가 많이 섞인 채널에서도 대상의 최근 메시지를 찾을 수 있도록
+  // 최대 500개까지만 페이지를 넘겨 확인한다.
+  for (let page = 0; page < 5 && targets.length < limit; page += 1) {
+    const messages = await channel.messages.fetch({ limit: 100, ...(before ? { before } : {}) });
+    if (!messages.size) break;
+
+    for (const message of messages.values()) {
+      if (message.author.id === userId) {
+        targets.push(message);
+        if (targets.length >= limit) break;
+      }
+    }
+
+    before = messages.last()?.id;
+    if (messages.size < 100 || !before) break;
+  }
+
+  let deletedCount = 0;
+  let failedCount = 0;
+  for (const message of targets) {
+    try {
+      await message.delete();
+      deletedCount += 1;
+    } catch (error) {
+      failedCount += 1;
+      console.error(`Failed to delete punishment message ${message.id}:`, error);
+    }
+  }
+
+  return { deletedCount, failedCount };
+}
+
 async function runRoulette(interaction) {
   if (!interaction.guild) {
     return { success: false, message: "여긴 서버에서만 되는 거다냥!" };
@@ -1219,7 +1272,7 @@ async function registerCommands() {
   await rest.put(Routes.applicationGuildCommands(clientId, guildId), {
     body: commands,
   });
-  console.log(`Registered commands for guild ${guildId}: /안녕, /2시, /2시테스트, /룰렛, /룰렛초기화, /나가`);
+  console.log(`Registered commands for guild ${guildId}: /안녕, /2시, /2시테스트, /룰렛, /룰렛초기화, /나가, /응징`);
 }
 
 client.once("ready", async () => {
@@ -1379,6 +1432,83 @@ client.on("interactionCreate", async (interaction) => {
       scheduleRouletteRoleRemoval(interaction.guildId, interaction.user.id, result.grantedRoleId, result.removalDelayMs);
     }
 
+    return;
+  }
+
+  if (interaction.commandName === "응징") {
+    if (!isAdminInteraction(interaction)) {
+      await interaction.reply({ content: "❌ 관리자만 쓸 수 있다냥.", flags: 64 });
+      return;
+    }
+
+    const targetUser = interaction.options.getUser("대상");
+    if (!interaction.guild || !targetUser) {
+      await interaction.reply({ content: "❌ 응징할 대상을 찾지 못했다냥.", flags: 64 });
+      return;
+    }
+
+    if (targetUser.id === interaction.user.id || targetUser.bot) {
+      await interaction.reply({ content: "❌ 자기 자신이나 봇은 응징 대상으로 지정할 수 없다냥.", flags: 64 });
+      return;
+    }
+
+    await interaction.deferReply();
+
+    try {
+      const targetMember = await interaction.guild.members.fetch(targetUser.id).catch(() => null);
+      const loseRole = loseRoleId
+        ? await interaction.guild.roles.fetch(loseRoleId).catch(() => null)
+        : null;
+      const botMember = interaction.guild.members.me;
+      const channelPermissions = botMember && interaction.channel
+        ? interaction.channel.permissionsFor(botMember)
+        : null;
+
+      if (!targetMember) {
+        await interaction.editReply("❌ 서버에서 대상을 찾지 못했다냥.");
+        return;
+      }
+
+      if (!loseRole) {
+        await interaction.editReply("❌ `LOSE_ROLE_ID` 꽝 역할 설정을 확인해라냥.");
+        return;
+      }
+
+      if (!botMember?.permissions.has(PermissionFlagsBits.ManageRoles) || !loseRole.editable) {
+        await interaction.editReply("❌ 꽝 역할을 줄 권한이 없거나 봇 역할 순서가 너무 낮다냥.");
+        return;
+      }
+
+      if (
+        !channelPermissions?.has(PermissionFlagsBits.ViewChannel)
+        || !channelPermissions.has(PermissionFlagsBits.ReadMessageHistory)
+        || !channelPermissions.has(PermissionFlagsBits.ManageMessages)
+      ) {
+        await interaction.editReply("❌ 이 채널의 메시지를 읽고 관리할 권한이 없다냥.");
+        return;
+      }
+
+      if (!targetMember.roles.cache.has(loseRole.id)) {
+        await targetMember.roles.add(loseRole.id, `${interaction.user.tag}의 /응징 명령어`);
+      }
+      scheduleRouletteRoleRemoval(
+        interaction.guildId,
+        targetUser.id,
+        loseRole.id,
+        punishmentRoleDurationMs,
+      );
+
+      const deletion = await deleteRecentMessagesByUser(interaction.channel, targetUser.id, 5);
+      const failureText = deletion.failedCount > 0
+        ? ` (${deletion.failedCount}개는 삭제에 실패했다냥)`
+        : "";
+      await interaction.editReply(
+        `🔨 ${targetUser}, 까불지 마라냥! 5분 동안 얌전히 반성해라냥. 최근 메시지 ${deletion.deletedCount}개도 지웠다냥.${failureText}`,
+      );
+    } catch (error) {
+      console.error("응징 명령어 실행 중 오류:", error);
+      await interaction.editReply("❌ 응징 처리 중 문제가 생겼다냥.");
+    }
     return;
   }
 

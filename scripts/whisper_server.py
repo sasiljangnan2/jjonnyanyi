@@ -36,6 +36,12 @@ def clean_ollama_reply(text: str) -> str:
     for line in cleaned.splitlines():
         normalized_line = line.strip().strip("*").lower()
         if any(phrase in normalized_line for phrase in blocked_phrases):
+            first_hangul_index = next(
+                (index for index, char in enumerate(line) if "\uac00" <= char <= "\ud7a3"),
+                -1,
+            )
+            if first_hangul_index >= 0:
+                kept_lines.append(line[first_hangul_index:].strip().strip("*"))
             continue
         if normalized_line:
             kept_lines.append(line.strip().strip("*"))
@@ -45,8 +51,7 @@ def clean_ollama_reply(text: str) -> str:
 
 def is_korean_reply(text: str) -> bool:
     hangul_count = sum(1 for char in text if "\uac00" <= char <= "\ud7a3")
-    latin_count = sum(1 for char in text if char.isascii() and char.isalpha())
-    return hangul_count >= 2 and latin_count <= max(12, hangul_count // 2)
+    return hangul_count >= 2
 
 
 def request_ollama_chat(model_name: str, system_prompt: str, messages: list) -> str:
@@ -64,6 +69,17 @@ def request_ollama_chat(model_name: str, system_prompt: str, messages: list) -> 
         content = str(message.get("content", "")).strip()
         if role in ("user", "assistant") and content:
             cleaned_messages.append({"role": role, "content": content})
+
+    if cleaned_messages and cleaned_messages[-1]["role"] == "user":
+        cleaned_messages[-1]["content"] += "\n/no_think"
+    original_user_message = next(
+        (
+            message["content"].replace("\n/no_think", "").strip()
+            for message in reversed(cleaned_messages)
+            if message["role"] == "user"
+        ),
+        "",
+    )
 
     def call_ollama(request_messages):
         payload = json.dumps(
@@ -90,12 +106,24 @@ def request_ollama_chat(model_name: str, system_prompt: str, messages: list) -> 
     if cleaned_reply and is_korean_reply(cleaned_reply):
         return cleaned_reply
 
+    if cleaned_reply:
+        retry_instruction = (
+            "아래 답변의 의미만 자연스러운 한국어 두 문장 이내로 번역해라. "
+            "설명이나 번역 과정은 쓰지 마라.\n\n"
+            f"{cleaned_reply}\n/no_think"
+        )
+    else:
+        retry_instruction = (
+            "다음 질문에 자연스러운 한국어로만 답해라. 분석이나 계획은 쓰지 마라.\n\n"
+            f"{original_user_message}\n/no_think"
+        )
+
     retry_messages = [
-        *cleaned_messages,
         {
-            "role": "user",
-            "content": "방금 답변은 사용하지 말고, 원래 질문에 대한 최종 답변만 자연스러운 한국어로 다시 말해라.",
+            "role": "system",
+            "content": "/no_think\n반드시 최종 한국어 답변만 출력하는 번역가다.",
         },
+        {"role": "user", "content": retry_instruction},
     ]
     retried_reply = call_ollama(retry_messages)
     if retried_reply and is_korean_reply(retried_reply):
