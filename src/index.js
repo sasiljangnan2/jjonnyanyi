@@ -156,13 +156,21 @@ const commands = [
     .toJSON(),
   new SlashCommandBuilder()
     .setName("응징")
-    .setDescription("대상에게 꽝 역할을 5분 주고 최근 메시지 5개를 지운다냥")
+    .setDescription("대상에게 꽝 역할을 5분 주고 선택한 개수만큼 메시지를 지운다냥")
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .addUserOption((option) =>
       option
         .setName("대상")
         .setDescription("응징할 대상을 골라라냥")
         .setRequired(true)
+    )
+    .addIntegerOption((option) =>
+      option
+        .setName("개수")
+        .setDescription("삭제할 메시지 개수다냥 (생략하면 삭제하지 않는다냥)")
+        .setMinValue(0)
+        .setMaxValue(100)
+        .setRequired(false)
     )
     .toJSON(),
   new SlashCommandBuilder()
@@ -1136,7 +1144,8 @@ function scheduleRouletteRoleRemoval(guildId, userId, roleId, delayMs = roulette
   rouletteRemovalTimers.set(timerKey, timer);
 }
 
-async function deleteRecentMessagesByUser(channel, userId, limit = 5) {
+async function deleteRecentMessagesByUser(channel, userId, limit = 0) {
+  if (limit <= 0) return { deletedCount: 0, failedCount: 0 };
   if (!channel?.isTextBased() || !channel.messages) {
     return { deletedCount: 0, failedCount: 0 };
   }
@@ -1436,6 +1445,7 @@ client.on("interactionCreate", async (interaction) => {
   }
 
   if (interaction.commandName === "응징") {
+    const deleteCount = interaction.options.getInteger("개수") ?? 0;
     if (!isAdminInteraction(interaction)) {
       await interaction.reply({ content: "❌ 관리자만 쓸 수 있다냥.", flags: 64 });
       return;
@@ -1479,11 +1489,11 @@ client.on("interactionCreate", async (interaction) => {
         return;
       }
 
-      if (
+      if (deleteCount > 0 && (
         !channelPermissions?.has(PermissionFlagsBits.ViewChannel)
         || !channelPermissions.has(PermissionFlagsBits.ReadMessageHistory)
         || !channelPermissions.has(PermissionFlagsBits.ManageMessages)
-      ) {
+      )) {
         await interaction.editReply("❌ 이 채널의 메시지를 읽고 관리할 권한이 없다냥.");
         return;
       }
@@ -1498,12 +1508,17 @@ client.on("interactionCreate", async (interaction) => {
         punishmentRoleDurationMs,
       );
 
-      const deletion = await deleteRecentMessagesByUser(interaction.channel, targetUser.id, 5);
+      const deletion = deleteCount > 0
+        ? await deleteRecentMessagesByUser(interaction.channel, targetUser.id, deleteCount)
+        : { deletedCount: 0, failedCount: 0 };
       const failureText = deletion.failedCount > 0
         ? ` (${deletion.failedCount}개는 삭제에 실패했다냥)`
         : "";
+      const deletionText = deleteCount > 0
+        ? ` 최근 메시지 ${deletion.deletedCount}개도 지웠다냥.${failureText}`
+        : "";
       await interaction.editReply(
-        `🔨 ${targetUser}, 까불지 마라냥! 5분 동안 얌전히 반성해라냥. 최근 메시지 ${deletion.deletedCount}개도 지웠다냥.${failureText}`,
+        `🔨 ${targetUser}, 까불지 마라냥! 5분 동안 얌전히 반성해라냥.${deletionText}`,
       );
     } catch (error) {
       console.error("응징 명령어 실행 중 오류:", error);
