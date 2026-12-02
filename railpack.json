@@ -12,7 +12,7 @@
         "echo 'e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256  /usr/local/bin/yt-dlp' | sha256sum -c -",
         "chmod 755 /usr/local/bin/yt-dlp"
       ],
-      "deployOutputs": ["/usr/local/bin/yt-dlp"]
+      "deployOutputs": [{ "include": ["/usr/local/bin/yt-dlp"] }]
     }
   },
   "deploy": {

@@ -44,3 +44,10 @@
 - Railway는 `railpack.json`으로 `yt-dlp`와 FFmpeg를 설치한다. 로컬에서는
   [yt-dlp 공식 실행 파일](https://github.com/yt-dlp/yt-dlp/releases/latest)을 PATH에 추가하거나
   `YTDLP_PATH`에 실행 파일의 전체 경로를 지정한다.
+
+### 웹 관리
+
+Railway 서비스에 공개 도메인(`*.up.railway.app`)이 있으면 서버 관리자가
+Discord에서 `/sr관리`로 주소와 연결 코드를 받을 수 있다. 관리 사이트에
+두 값을 입력하면 재생 상태와 대기열을 보고, 곡 추가·삭제·건너뛰기·전체 정지를
+제어할 수 있다. 연결 코드는 1시간 뒤 또는 봇 재시작 시 만료된다.

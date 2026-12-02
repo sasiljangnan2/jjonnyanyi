@@ -1,11 +1,13 @@
 require("dotenv").config();
 
 const http = require("http");
+const { randomUUID } = require("node:crypto");
 const fs = require("fs");
 const path = require("path");
 const cron = require("node-cron");
 const prism = require("prism-media");
 const { normalizeYouTubeUrl, playYouTubeTrack } = require("./song-requests");
+const { createSrAdmin, SrAdminError } = require("./sr-admin");
 
 const {
   ChannelType,
@@ -104,8 +106,18 @@ const client = new Client({
 });
 
 const port = Number(process.env.PORT || 3000);
+const srAdmin = createSrAdmin({
+  guildId,
+  getGuild: () => client.guilds.cache.get(guildId),
+  snapshot: getSrSnapshot,
+  control: controlSrPlayback,
+});
 
 const server = http.createServer((request, response) => {
+  if (request.url?.startsWith("/api/sr/")) {
+    void srAdmin.handle(request, response);
+    return;
+  }
   if (request.url === "/" || request.url === "/health") {
     response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
     response.end("ok");
@@ -204,6 +216,11 @@ const commands = [
       .setDescription("신청할 유튜브 영상 링크")
       .setMaxLength(500)
       .setRequired(true))
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName("sr관리")
+    .setDescription("SR 관리 사이트에 연결할 코드를 발급한다냥!")
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .toJSON(),
 ];
 
@@ -867,6 +884,9 @@ function createVoiceSession(guild, voiceChannel) {
     isPlaying: false,
     songs: [],
     musicActive: false,
+    currentSong: null,
+    currentSongController: null,
+    playbackError: null,
   };
 
   voiceSessions.set(guild.id, session);
@@ -952,6 +972,7 @@ async function startVoiceSession(interaction) {
 
 function updateSongReply(song, message) {
   const { interaction, url } = song;
+  if (!interaction) return;
   const content = `${message}\n<${url}>`;
   song.reply = song.reply.then(async () => {
     try {
@@ -966,24 +987,126 @@ function updateSongReply(song, message) {
 
 async function playSongQueue(session) {
   session.musicActive = true;
-  const signal = session.closeController.signal;
+  const closeSignal = session.closeController.signal;
   try {
-    while (!signal.aborted && session.songs.length > 0) {
+    while (!closeSignal.aborted && session.songs.length > 0) {
       const song = session.songs.shift();
+      const songController = new AbortController();
+      const signal = AbortSignal.any([closeSignal, songController.signal]);
+      session.currentSong = song;
+      session.currentSongController = songController;
       try {
         await entersState(session.player, AudioPlayerStatus.Idle, signal);
-        await playYouTubeTrack(session.player, song.url, signal, () => updateSongReply(song, "▶️ 재생 시작이다냥!"));
+        await playYouTubeTrack(session.player, song.url, signal, () => {
+          song.started = true;
+          session.playbackError = null;
+          updateSongReply(song, "▶️ 재생 시작이다냥!");
+        });
       } catch (error) {
-        if (signal.aborted) break;
+        if (signal.aborted) continue;
         console.error(`Song playback failed for ${song.url}:`, error);
         const message = error.code === "ENOENT" || error.message.includes("FFmpeg/avconv not found")
           ? "❌ 재생 도구를 찾지 못했다냥. 서버의 yt-dlp와 FFmpeg 설치를 확인해라냥."
           : "❌ 이 영상의 소리를 재생할 수 없었다냥.";
+        session.playbackError = message;
         updateSongReply(song, message);
+      } finally {
+        session.currentSong = null;
+        session.currentSongController = null;
       }
     }
   } finally {
     session.musicActive = false;
+  }
+}
+
+function enqueueSong(session, url, interaction = null) {
+  if (session.songs.length >= songQueueLimit) return null;
+
+  const position = session.musicActive ? session.songs.length + 1 : 0;
+  session.playbackError = null;
+  const song = { id: randomUUID(), url, interaction, reply: Promise.resolve(), started: false };
+  updateSongReply(song, position ? `🎵 대기열 ${position}번째에 넣었다냥!` : "🎵 재생 준비 중이다냥!");
+  session.songs.push(song);
+  if (!session.musicActive) void playSongQueue(session);
+  return position;
+}
+
+function getSrSnapshot(guild, member) {
+  const session = voiceSessions.get(guild.id);
+  const song = session?.currentSongController?.signal.aborted ? null : session?.currentSong;
+  const voiceChannel = guild.channels.cache.get(session?.connection.joinConfig.channelId);
+  const requesterChannel = member.voice.channel;
+  const track = ({ id, url }) => ({ id, url });
+  return {
+    serverName: guild.name,
+    voiceChannel: voiceChannel?.name ?? null,
+    requesterChannel: requesterChannel?.type === ChannelType.GuildVoice ? requesterChannel.name : null,
+    current: song ? {
+      ...track(song),
+      started: song.started,
+      elapsedSeconds: song.started ? Math.floor((session.player.state.playbackDuration ?? 0) / 1000) : 0,
+    } : null,
+    queue: (session?.songs ?? []).map(track),
+    queueLimit: songQueueLimit,
+    playbackError: session?.playbackError ?? null,
+  };
+}
+
+async function controlSrPlayback(guild, member, body) {
+  let session = voiceSessions.get(guild.id);
+  switch (body.action) {
+    case "add": {
+      const url = typeof body.url === "string" && normalizeYouTubeUrl(body.url);
+      if (!url) throw new SrAdminError(400, "유튜브 영상 링크를 입력해 주세요.");
+      if (!session) {
+        const channel = member.voice.channel;
+        if (channel?.type !== ChannelType.GuildVoice) {
+          throw new SrAdminError(409, "봇을 부르려면 먼저 디스코드 음성 채널에 들어가 주세요.");
+        }
+        const permissions = channel.permissionsFor(client.user);
+        if (!permissions?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect, PermissionFlagsBits.Speak])) {
+          throw new SrAdminError(403, "음성 채널에서 봇의 연결과 말하기 권한을 확인해 주세요.");
+        }
+        if (channel.full && !permissions.has(PermissionFlagsBits.MoveMembers)) {
+          throw new SrAdminError(409, "음성 채널이 꽉 찼습니다.");
+        }
+        session = createVoiceSession(guild, channel);
+      }
+      await session.ready;
+      session.closeController.signal.throwIfAborted();
+      const position = enqueueSong(session, url);
+      if (position === null) throw new SrAdminError(409, "대기열이 가득 찼습니다.");
+      return { message: position ? `대기열 ${position}번째에 추가했습니다.` : "재생을 준비합니다." };
+    }
+    case "skip": {
+      if (!session?.currentSong || session.currentSong.id !== body.id || session.currentSongController.signal.aborted) {
+        throw new SrAdminError(409, "재생 중인 곡이 바뀌었습니다. 화면을 새로고침해 주세요.");
+      }
+      updateSongReply(session.currentSong, "⏭️ 관리 화면에서 이 곡을 건너뛰었다냥.");
+      session.currentSongController.abort();
+      return { message: "곡을 건너뛰었습니다." };
+    }
+    case "remove": {
+      const index = session?.songs.findIndex((song) => song.id === body.id) ?? -1;
+      if (index < 0) throw new SrAdminError(409, "대기열에서 곡을 찾을 수 없습니다.");
+      const [song] = session.songs.splice(index, 1);
+      updateSongReply(song, "❌ 관리 화면에서 이 곡을 대기열에서 뺐다냥.");
+      return { message: "대기열에서 곡을 삭제했습니다." };
+    }
+    case "stop": {
+      if (session) {
+        for (const song of session.songs) updateSongReply(song, "⏹️ 관리 화면에서 대기열을 비웠다냥.");
+        session.songs.length = 0;
+        if (session.currentSong && !session.currentSongController.signal.aborted) {
+          updateSongReply(session.currentSong, "⏹️ 관리 화면에서 재생을 멈췄다냥.");
+          session.currentSongController.abort();
+        }
+      }
+      return { message: "재생을 멈추고 대기열을 비웠습니다." };
+    }
+    default:
+      throw new SrAdminError(400, "지원하지 않는 재생 명령입니다.");
   }
 }
 
@@ -1021,18 +1144,9 @@ async function handleSongRequest(interaction) {
     session ??= createVoiceSession(guild, voiceChannel);
     await session.ready;
     session.closeController.signal.throwIfAborted();
-    if (session.songs.length >= songQueueLimit) {
+    if (enqueueSong(session, url, interaction) === null) {
       await interaction.editReply(`❌ 대기열이 ${songQueueLimit}곡으로 가득 찼다냥.`);
-      return;
     }
-
-    const message = session.musicActive
-      ? `🎵 대기열 ${session.songs.length + 1}번째에 넣었다냥!`
-      : "🎵 재생 준비 중이다냥!";
-    const song = { url, interaction, reply: Promise.resolve() };
-    updateSongReply(song, message);
-    session.songs.push(song);
-    if (!session.musicActive) void playSongQueue(session);
   } catch (error) {
     console.error("SR command failed:", error);
     await interaction.editReply("❌ 음성 채널에 연결하지 못했다냥.");
@@ -1537,6 +1651,24 @@ client.on("interactionCreate", async (interaction) => {
 
   if (interaction.commandName === "sr") {
     await handleSongRequest(interaction);
+    return;
+  }
+
+  if (interaction.commandName === "sr관리") {
+    if (!isAdminInteraction(interaction) || interaction.guildId !== guildId) {
+      await interaction.reply({ content: "❌ 서버 관리자만 쓸 수 있다냥.", flags: 64 });
+      return;
+    }
+    const domain = (process.env.RAILWAY_PUBLIC_DOMAIN || "").trim();
+    if (!/^[a-z0-9-]+\.up\.railway\.app$/i.test(domain)) {
+      await interaction.reply({ content: "❌ Railway에서 공개 도메인을 만든 다음 다시 실행해라냥.", flags: 64 });
+      return;
+    }
+    const code = srAdmin.issue(interaction.guildId, interaction.user.id);
+    await interaction.reply({
+      content: `🎵 SR 관리 화면에 아래 값을 입력해라냥. 코드는 1시간 동안 유효하다냥.\n서버 주소: https://${domain}\n연결 코드: \`${code}\``,
+      flags: 64,
+    });
     return;
   }
 
