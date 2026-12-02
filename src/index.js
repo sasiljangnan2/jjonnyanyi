@@ -5,8 +5,10 @@ const fs = require("fs");
 const path = require("path");
 const cron = require("node-cron");
 const prism = require("prism-media");
+const { normalizeYouTubeUrl, playYouTubeTrack } = require("./song-requests");
 
 const {
+  ChannelType,
   Client,
   GatewayIntentBits,
   REST,
@@ -78,6 +80,7 @@ const voiceConversationSystemPrompt = (process.env.VOICE_CONVERSATION_SYSTEM_PRO
 const voiceTempDir = path.join(__dirname, "..", "tmp", "voice");
 const voiceSessions = new Map();
 const recentVoiceCommands = new Map();
+const songQueueLimit = 20;
 
 fs.mkdirSync(voiceTempDir, { recursive: true });
 
@@ -191,7 +194,16 @@ const commands = [
     .toJSON(),
   new SlashCommandBuilder()
     .setName("음성퇴장")
-    .setDescription("음성채팅 듣기를 멈추고 나간다냥!")
+    .setDescription("듣기와 노래 재생을 멈추고 음성 채널에서 나간다냥!")
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName("sr")
+    .setDescription("유튜브 영상의 소리를 음성 채널에서 재생한다냥!")
+    .addStringOption((option) => option
+      .setName("링크")
+      .setDescription("신청할 유튜브 영상 링크")
+      .setMaxLength(500)
+      .setRequired(true))
     .toJSON(),
 ];
 
@@ -585,15 +597,22 @@ async function createVoiceSpeechFile(text, guildId, userId) {
 }
 
 async function playVoiceReply(session, userId, text) {
+  const signal = session.closeController.signal;
+  if (signal.aborted || session.musicActive) return;
+
   const speechPath = await createVoiceSpeechFile(text, session.guildId, userId);
-  session.isPlaying = true;
+  let resource;
 
   try {
-    const resource = createAudioResource(speechPath);
+    if (signal.aborted || session.musicActive) return;
+
+    resource = createAudioResource(speechPath);
+    session.isPlaying = true;
     session.player.play(resource);
-    await entersState(session.player, AudioPlayerStatus.Playing, 15_000);
-    await entersState(session.player, AudioPlayerStatus.Idle, 90_000);
+    await entersState(session.player, AudioPlayerStatus.Playing, AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
+    await entersState(session.player, AudioPlayerStatus.Idle, AbortSignal.any([signal, AbortSignal.timeout(90_000)]));
   } finally {
+    if (resource && session.player.state.resource === resource) session.player.stop(true);
     session.isPlaying = false;
     await fs.promises.unlink(speechPath).catch(() => null);
   }
@@ -614,6 +633,7 @@ async function maybeHandleVoiceConversation(session, guild, outputChannel, userI
   recentVoiceCommands.set(conversationKey, now);
 
   const reply = await requestVoiceConversationReply(session, userId, text);
+  if (session.closeController.signal.aborted || session.musicActive) return false;
   await outputChannel.send({ content: `💬 <@${userId}>: ${text}\n🐱 ${reply}` });
 
   session.playbackQueue = session.playbackQueue
@@ -808,90 +828,82 @@ async function transcribeUserSpeech(guild, userId, outputChannelId, opusStream) 
   });
 }
 
-async function cleanupVoiceSession(guildId) {
+function cleanupVoiceSession(guildId) {
   const session = voiceSessions.get(guildId);
   if (!session) return;
 
-  try {
-    session.player?.stop(true);
-  } catch (error) {
-    console.error("Failed to stop voice player:", error);
-  }
-
-  try {
-    session.connection.destroy();
-  } catch (error) {
-    console.error("Failed to destroy voice connection:", error);
-  }
-
   voiceSessions.delete(guildId);
+  session.closeController.abort();
+  session.songs.length = 0;
+  session.player.stop(true);
+  if (session.connection.state.status !== VoiceConnectionStatus.Destroyed) session.connection.destroy();
 }
 
-async function startVoiceSession(interaction) {
-  if (!interaction.guild) {
-    return { ok: false, message: "서버에서만 쓸 수 있다냥." };
-  }
-
-  const member = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
-  const voiceChannel = member?.voice?.channel;
-  if (!voiceChannel) {
-    return { ok: false, message: "음성채팅에 먼저 들어가 있어야 한다냥." };
-  }
-
-  await cleanupVoiceSession(interaction.guild.id);
-
+function createVoiceSession(guild, voiceChannel) {
   const connection = joinVoiceChannel({
     channelId: voiceChannel.id,
-    guildId: interaction.guild.id,
-    adapterCreator: interaction.guild.voiceAdapterCreator,
+    guildId: guild.id,
+    adapterCreator: guild.voiceAdapterCreator,
     selfDeaf: false,
     selfMute: false,
   });
 
-  await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
-
   const player = createAudioPlayer({
     behaviors: {
       noSubscriber: NoSubscriberBehavior.Pause,
+      maxMissedFrames: 250,
     },
   });
-  connection.subscribe(player);
-
+  const closeController = new AbortController();
   const session = {
     connection,
     player,
-    outputChannelId: interaction.channelId,
-    guildId: interaction.guild.id,
+    closeController,
+    outputChannelId: null,
+    guildId: guild.id,
     activeUsers: new Set(),
     conversationHistory: new Map(),
     playbackQueue: Promise.resolve(),
     isPlaying: false,
+    songs: [],
+    musicActive: false,
   };
 
-  voiceSessions.set(interaction.guild.id, session);
+  voiceSessions.set(guild.id, session);
+  connection.subscribe(player);
+  const signal = closeController.signal;
+  session.ready = entersState(connection, VoiceConnectionStatus.Ready, AbortSignal.any([signal, AbortSignal.timeout(20_000)]))
+    .catch((error) => {
+      if (voiceSessions.get(guild.id) === session) cleanupVoiceSession(guild.id);
+      throw error;
+    });
 
   player.on("error", (error) => {
     console.error("Voice playback failed:", error);
   });
+  connection.on("error", (error) => {
+    console.error("Voice connection failed:", error);
+  });
 
   connection.receiver.speaking.on("start", async (userId) => {
-    if (session.isPlaying) return;
+    if (!session.outputChannelId || session.isPlaying || session.musicActive || signal.aborted) return;
     if (session.activeUsers.has(userId)) return;
     if (userId === client.user.id) return;
     session.activeUsers.add(userId);
 
     try {
-      const outputChannel = await interaction.guild.channels.fetch(session.outputChannelId).catch(() => null);
+      const outputChannel = await guild.channels.fetch(session.outputChannelId).catch(() => null);
+      if (!outputChannel?.isTextBased() || session.musicActive || signal.aborted) return;
 
       const opusStream = connection.receiver.subscribe(userId, {
         end: { behavior: EndBehaviorType.AfterSilence, duration: voiceAfterSilenceMs },
       });
-      const text = await transcribeUserSpeech(interaction.guild, userId, session.outputChannelId, opusStream);
+      const text = await transcribeUserSpeech(guild, userId, session.outputChannelId, opusStream);
 
-      if (outputChannel && outputChannel.isTextBased() && text) {
-        const commandHandled = await maybeHandleVoiceCommand(interaction.guild, outputChannel, userId, text);
+      if (text && !session.musicActive && !signal.aborted) {
+        const commandHandled = await maybeHandleVoiceCommand(guild, outputChannel, userId, text);
         if (!commandHandled) {
-          await maybeHandleVoiceConversation(session, interaction.guild, outputChannel, userId, text);
+          await maybeHandleVoiceConversation(session, guild, outputChannel, userId, text);
         }
       }
     } catch (error) {
@@ -903,17 +915,128 @@ async function startVoiceSession(interaction) {
 
   connection.on("stateChange", (_, newState) => {
     if (
-      newState.status === VoiceConnectionStatus.Disconnected ||
-      newState.status === VoiceConnectionStatus.Destroyed
+      voiceSessions.get(guild.id) === session &&
+      (newState.status === VoiceConnectionStatus.Disconnected || newState.status === VoiceConnectionStatus.Destroyed)
     ) {
-      cleanupVoiceSession(interaction.guild.id).catch(() => null);
+      cleanupVoiceSession(guild.id);
     }
   });
+
+  return session;
+}
+
+async function startVoiceSession(interaction) {
+  const guild = interaction.guild;
+  if (!guild) return "서버에서만 쓸 수 있다냥.";
+
+  const voiceChannel = guild.voiceStates.cache.get(interaction.user.id)?.channel;
+  if (!voiceChannel) return "음성채팅에 먼저 들어가 있어야 한다냥.";
+
+  let session = voiceSessions.get(guild.id);
+  if (session && session.connection.joinConfig.channelId !== voiceChannel.id) {
+    if (session.musicActive) return "다른 음성 채널에서 노래를 재생 중이다냥.";
+    cleanupVoiceSession(guild.id);
+    session = undefined;
+  }
+  session ??= createVoiceSession(guild, voiceChannel);
+  await session.ready;
+  session.closeController.signal.throwIfAborted();
+  session.outputChannelId = interaction.channelId;
 
   const conversationStatus = voiceConversationEnabled && voiceChatApiUrl && voiceTtsApiUrl
     ? " `쫀냥아`라고 부르면 대화도 할 수 있다냥."
     : "";
-  return { ok: true, message: `음성채팅 ${voiceChannel.name}에 들어가서 듣기 시작했다냥.${conversationStatus}` };
+  const listeningStatus = session.musicActive ? "곡이 끝나면 음성을 들을게냥." : "음성을 듣기 시작했다냥.";
+  return `음성채팅 ${voiceChannel.name}에 들어왔다냥. ${listeningStatus}${conversationStatus}`;
+}
+
+function updateSongReply(song, message) {
+  const { interaction, url } = song;
+  const content = `${message}\n<${url}>`;
+  song.reply = song.reply.then(async () => {
+    try {
+      await interaction.editReply(content);
+    } catch (error) {
+      // A song can wait longer than the interaction token lasts.
+      if (!interaction.channel?.isSendable()) throw error;
+      await interaction.channel.send({ content });
+    }
+  }).catch((error) => console.error("Failed to update song request:", error));
+}
+
+async function playSongQueue(session) {
+  session.musicActive = true;
+  const signal = session.closeController.signal;
+  try {
+    while (!signal.aborted && session.songs.length > 0) {
+      const song = session.songs.shift();
+      try {
+        await entersState(session.player, AudioPlayerStatus.Idle, signal);
+        await playYouTubeTrack(session.player, song.url, signal, () => updateSongReply(song, "▶️ 재생 시작이다냥!"));
+      } catch (error) {
+        if (signal.aborted) break;
+        console.error(`Song playback failed for ${song.url}:`, error);
+        const message = error.code === "ENOENT" || error.message.includes("FFmpeg/avconv not found")
+          ? "❌ 재생 도구를 찾지 못했다냥. 서버의 yt-dlp와 FFmpeg 설치를 확인해라냥."
+          : "❌ 이 영상의 소리를 재생할 수 없었다냥.";
+        updateSongReply(song, message);
+      }
+    }
+  } finally {
+    session.musicActive = false;
+  }
+}
+
+async function handleSongRequest(interaction) {
+  const url = normalizeYouTubeUrl(interaction.options.getString("링크", true));
+  if (!url) {
+    await interaction.reply({ content: "❌ 유튜브 영상 링크를 넣어라냥.", flags: 64 });
+    return;
+  }
+
+  const guild = interaction.guild;
+  const voiceChannel = guild?.voiceStates.cache.get(interaction.user.id)?.channel;
+  if (voiceChannel?.type !== ChannelType.GuildVoice) {
+    await interaction.reply({ content: "❌ 일반 음성 채널에 먼저 들어가라냥.", flags: 64 });
+    return;
+  }
+  const permissions = voiceChannel.permissionsFor(client.user);
+  if (!permissions?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect, PermissionFlagsBits.Speak])) {
+    await interaction.reply({ content: "❌ 이 음성 채널에서 쫀냥이에게 입장과 말하기 권한을 줘라냥.", flags: 64 });
+    return;
+  }
+
+  await interaction.deferReply();
+  try {
+    let session = voiceSessions.get(guild.id);
+    if (session && session.connection.joinConfig.channelId !== voiceChannel.id) {
+      await interaction.editReply("❌ 쫀냥이가 있는 음성 채널에서 신청해라냥.");
+      return;
+    }
+    if (!session && voiceChannel.full && !permissions.has(PermissionFlagsBits.MoveMembers)) {
+      await interaction.editReply("❌ 음성 채널이 꽉 찼다냥.");
+      return;
+    }
+
+    session ??= createVoiceSession(guild, voiceChannel);
+    await session.ready;
+    session.closeController.signal.throwIfAborted();
+    if (session.songs.length >= songQueueLimit) {
+      await interaction.editReply(`❌ 대기열이 ${songQueueLimit}곡으로 가득 찼다냥.`);
+      return;
+    }
+
+    const message = session.musicActive
+      ? `🎵 대기열 ${session.songs.length + 1}번째에 넣었다냥!`
+      : "🎵 재생 준비 중이다냥!";
+    const song = { url, interaction, reply: Promise.resolve() };
+    updateSongReply(song, message);
+    session.songs.push(song);
+    if (!session.musicActive) void playSongQueue(session);
+  } catch (error) {
+    console.error("SR command failed:", error);
+    await interaction.editReply("❌ 음성 채널에 연결하지 못했다냥.");
+  }
 }
 
 async function sendStickerByNameToChannel(guild, channelId, stickerName) {
@@ -1281,7 +1404,7 @@ async function registerCommands() {
   await rest.put(Routes.applicationGuildCommands(clientId, guildId), {
     body: commands,
   });
-  console.log(`Registered commands for guild ${guildId}: /안녕, /2시, /2시테스트, /룰렛, /룰렛초기화, /나가, /응징`);
+  console.log(`Registered commands for guild ${guildId}: ${commands.map(({ name }) => `/${name}`).join(", ")}`);
 }
 
 client.once("ready", async () => {
@@ -1382,26 +1505,38 @@ client.on("interactionCreate", async (interaction) => {
   }
 
   if (interaction.commandName === "음성입장") {
+    await interaction.deferReply({ flags: 64 });
     try {
-      const result = await startVoiceSession(interaction);
-      await interaction.reply({ content: result.message, flags: 64 });
+      await interaction.editReply(await startVoiceSession(interaction));
     } catch (error) {
       console.error("음성입장 명령어 실행 중 오류:", error);
-      await interaction.reply({ content: "음성채팅에 들어가는 중 문제가 생겼다냥.", flags: 64 });
+      await interaction.editReply("음성채팅에 들어가는 중 문제가 생겼다냥.");
     }
     return;
   }
 
   if (interaction.commandName === "음성퇴장") {
     try {
-      if (interaction.guild) {
-        await cleanupVoiceSession(interaction.guild.id);
+      const guild = interaction.guild;
+      if (guild) {
+        const session = voiceSessions.get(guild.id);
+        const userVoiceChannelId = guild.voiceStates.cache.get(interaction.user.id)?.channelId;
+        if (session?.musicActive && session.connection.joinConfig.channelId !== userVoiceChannelId && !isAdminInteraction(interaction)) {
+          await interaction.reply({ content: "❌ 쫀냥이가 있는 음성 채널에서 퇴장시켜라냥.", flags: 64 });
+          return;
+        }
+        cleanupVoiceSession(guild.id);
       }
-      await interaction.reply({ content: "음성채팅 듣기를 멈추고 나왔다냥.", flags: 64 });
+      await interaction.reply({ content: "음성 채널에서 나왔다냥.", flags: 64 });
     } catch (error) {
       console.error("음성퇴장 명령어 실행 중 오류:", error);
       await interaction.reply({ content: "음성채팅에서 나오는 중 문제가 생겼다냥.", flags: 64 });
     }
+    return;
+  }
+
+  if (interaction.commandName === "sr") {
+    await handleSongRequest(interaction);
     return;
   }
 
