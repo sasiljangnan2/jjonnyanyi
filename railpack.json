@@ -8,8 +8,8 @@
     "install-sr-tools": {
       "commands": [
         "mkdir -p /usr/local/bin",
-        "curl -fsSL --retry 2 https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp -o /usr/local/bin/yt-dlp",
-        "echo 'e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256  /usr/local/bin/yt-dlp' | sha256sum -c -",
+        "curl -fsSL --retry 2 https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/download/2026.12.02.233149/yt-dlp -o /usr/local/bin/yt-dlp",
+        "echo '7a5feac3084a02b4ee0612f18763aa70b5b0e8894f116202ba01eab981fcbec8  /usr/local/bin/yt-dlp' | sha256sum -c -",
         "chmod 755 /usr/local/bin/yt-dlp"
       ],
       "deployOutputs": [{ "include": ["/usr/local/bin/yt-dlp"] }]
