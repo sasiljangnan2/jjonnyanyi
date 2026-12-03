@@ -1,8 +1,11 @@
 const { createHash, randomBytes, timingSafeEqual } = require("node:crypto");
 const { once } = require("node:events");
 const { PassThrough } = require("node:stream");
+const { setTimeout: delay } = require("node:timers/promises");
+const { stripVTControlCharacters } = require("node:util");
 const WebSocket = require("ws");
-const { normalizeYouTubeUrl, playOpusStream, streamYouTubeOpus } = require("./song-requests");
+const { normalizeYouTubeUrl, playOpusStream } = require("./song-requests");
+const { isDownloadReset, maxPcAudioBytes, streamPreparedPcAudio } = require("./sr-prepared-audio");
 
 const endpointPath = "/api/sr-pc/v1";
 const headerSize = 16;
@@ -10,7 +13,6 @@ const chunkSize = 16 * 1024;
 // A few seconds of 96 kbps Opus; keep this below the pipe's high-water mark.
 const startupBufferBytes = 32 * 1024;
 const startupTimeoutMs = 45_000;
-const byteLimit = 24 * 1024 * 1024;
 const tokenPattern = /^[A-Za-z0-9_-]{32,128}$/;
 const workerErrors = new Set(["source-limited", "tools", "source-failed"]);
 
@@ -66,7 +68,7 @@ function createPcWorkerRelay(server, rawToken) {
     const job = {
       id: header.toString("hex"), header, socket: worker,
       audio: new PassThrough({ highWaterMark: 64 * 1024 }),
-      controller: new AbortController(), received: 0, waitingDrain: false, finished: false,
+      controller: new AbortController(), title: null, received: 0, waitingDrain: false, finished: false,
     };
     active = job;
     const signal = AbortSignal.any([sessionSignal, job.controller.signal]);
@@ -86,7 +88,7 @@ function createPcWorkerRelay(server, rawToken) {
       }
       await playOpusStream(player, job.audio, signal, () => {
         clearTimeout(startupTimer);
-        onPlaying();
+        onPlaying(job.title);
       }, {
         sourceFinished: () => job.finished,
         onStalled: () => job.controller.abort(new PcWorkerError("stream-stalled")),
@@ -107,7 +109,9 @@ function createPcWorkerRelay(server, rawToken) {
     if (!binary) {
       const message = readJson(data);
       if (message?.id !== job.id) return;
-      if (message.type === "end") {
+      if (message.type === "title" && job.received === 0 && !job.title) {
+        job.title = displayTitle(message.title);
+      } else if (message.type === "end") {
         job.finished = true;
         job.audio.end();
         job.audio.emit("sr-buffer-ready");
@@ -125,7 +129,7 @@ function createPcWorkerRelay(server, rawToken) {
     }
     const needStartupBuffer = job.received < startupBufferBytes;
     job.received += data.length - headerSize;
-    if (job.received > byteLimit) {
+    if (job.received > maxPcAudioBytes) {
       job.controller.abort(new PcWorkerError("limit"));
       return;
     }
@@ -185,7 +189,9 @@ function createPcWorkerRelay(server, rawToken) {
 }
 
 function sourceErrorCode(error) {
+  if (error?.tool === "pc-audio") return error.code;
   if (/confirm you.re not a bot|\b429\b|too many requests|requires login/i.test(error?.message ?? "")) return "source-limited";
+  if (isDownloadReset(error)) return "download-reset";
   if (["ENOENT", "EACCES", "EPERM"].includes(error?.code) || !error?.tool) return "tools";
   return "source-failed";
 }
@@ -211,7 +217,14 @@ function sendAudioChunk(socket, job, chunk, signal) {
   });
 }
 
-function runPcWorker({ endpoint, token, signal, onReady = () => {}, getAudio = streamYouTubeOpus }) {
+function displayTitle(value) {
+  if (typeof value !== "string") return null;
+  const title = stripVTControlCharacters(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").replace(/\s+/gu, " ").trim();
+  const characters = [...title];
+  return characters.length > 160 ? `${characters.slice(0, 159).join("")}…` : title || null;
+}
+
+function runPcWorker({ endpoint, token, signal, onReady = () => {}, onTrackStatus = () => {}, getAudio = streamPreparedPcAudio }) {
   if (!tokenPattern.test(token ?? "")) throw new PcWorkerError("config");
   signal?.throwIfAborted();
   const socket = new WebSocket(endpoint, {
@@ -221,18 +234,23 @@ function runPcWorker({ endpoint, token, signal, onReady = () => {}, getAudio = s
 
   return new Promise((resolve, reject) => {
     let job;
-    let idleTimer;
-    let result;
+    let heartbeat;
     let failure;
+    let alive = true;
     const onAbort = () => socket.terminate();
     signal?.addEventListener("abort", onAbort, { once: true });
     socket.on("open", () => {
-      idleTimer = setTimeout(() => {
-        result = "idle";
-        socket.close();
-      }, 5 * 60 * 1000);
+      heartbeat = setInterval(() => {
+        if (!alive) return socket.terminate();
+        if (socket.readyState === WebSocket.OPEN) {
+          alive = false;
+          socket.ping(undefined, undefined, (error) => { if (error) socket.terminate(); });
+        }
+      }, 20_000);
+      heartbeat.unref();
       onReady();
     });
+    socket.on("pong", () => { alive = true; });
     socket.on("unexpected-response", (_, response) => {
       response.resume();
       failure = new PcWorkerError(response.statusCode === 401 ? "auth" : response.statusCode === 409 ? "busy" : "offline");
@@ -243,53 +261,123 @@ function runPcWorker({ endpoint, token, signal, onReady = () => {}, getAudio = s
       if (binary) return;
       const message = readJson(data);
       if (message?.type === "ack" && job && message.id === job.id) job.ack?.();
-      if (message?.type === "cancel" && job && message.id === job.id) job.controller.abort();
+      if (message?.type === "cancel" && job && message.id === job.id) {
+        const task = job;
+        task.controller.abort();
+        finishTrack(task, { status: "cancelled" });
+        return;
+      }
       if (message?.type !== "play" || job) return;
 
-      clearTimeout(idleTimer);
       const url = normalizeYouTubeUrl(message.url);
       if (!url || url !== message.url || typeof message.id !== "string" || !/^[0-9a-f]{32}$/.test(message.id)) {
         failure = new PcWorkerError("source-failed");
         socket.close(1008, "Invalid audio request");
         return;
       }
-      job = { id: message.id, header: Buffer.from(message.id, "hex"), controller: new AbortController(), ack: null };
-      void sendTrack(job, url);
+      job = { id: message.id, header: Buffer.from(message.id, "hex"), controller: new AbortController(),
+        ack: null, url, title: null, status: "loading" };
+      reportTrack(job, { status: job.status });
+      void sendTrack(job);
     });
     socket.once("close", () => {
-      clearTimeout(idleTimer);
+      clearInterval(heartbeat);
       signal?.removeEventListener("abort", onAbort);
-      job?.controller.abort();
-      if (result) resolve(result);
-      else if (signal?.aborted) resolve("cancelled");
+      if (job) {
+        const task = job;
+        task.controller.abort();
+        if (signal?.aborted) job = undefined;
+        else finishTrack(task, { status: "failed", code: failure?.code ?? "offline" });
+      }
+      if (signal?.aborted) resolve("cancelled");
       else reject(failure ?? new PcWorkerError("offline"));
     });
 
-    async function sendTrack(task, url) {
+    function reportTrack(task, outcome) {
+      onTrackStatus({ url: task.url, title: task.title, ...outcome });
+    }
+
+    function finishTrack(task, outcome) {
+      if (job !== task) return;
+      job = undefined;
+      reportTrack(task, outcome);
+    }
+
+    async function sendTrack(task) {
       try {
-        await getAudio(url, task.controller.signal, async (media, mediaSignal) => {
+        await getAudio(task.url, task.controller.signal, async (media, mediaSignal) => {
           for await (const chunk of media) {
+            mediaSignal.throwIfAborted();
+            if (!chunk.length) continue;
+            if (task.status !== "sending") {
+              if (task.title) sendJson(socket, { type: "title", id: task.id, title: task.title });
+              task.status = "sending";
+              reportTrack(task, { status: task.status });
+            }
             for (let offset = 0; offset < chunk.length; offset += chunkSize) {
               await sendAudioChunk(socket, task, chunk.subarray(offset, offset + chunkSize), mediaSignal);
             }
           }
+        }, {
+          onTitle(value) {
+            const title = displayTitle(value);
+            if (job !== task || !title || title === task.title) return;
+            task.title = title;
+            reportTrack(task, { status: task.status });
+          },
+          onPrepared() {
+            if (job !== task) return;
+            task.status = "prepared";
+            reportTrack(task, { status: task.status });
+          },
+          onDownloadRetry() {
+            if (job === task) reportTrack(task, { status: "download-retry" });
+          },
+          onCleanupError() {
+            if (job === task) reportTrack(task, { status: "cleanup-warning" });
+          },
         });
         task.controller.signal.throwIfAborted();
-        if (sendJson(socket, { type: "end", id: task.id })) result = "sent";
+        if (sendJson(socket, { type: "end", id: task.id })) finishTrack(task, { status: "sent" });
       } catch (error) {
-        if (socket.readyState === WebSocket.OPEN) {
-          if (task.controller.signal.aborted) result = "cancelled";
-          else {
-            const code = sourceErrorCode(error);
-            sendJson(socket, { type: "error", id: task.id, code });
-            failure = new PcWorkerError(code);
-          }
+        if (job !== task || socket.readyState !== WebSocket.OPEN) return;
+        if (error instanceof PcWorkerError && error.code === "offline") {
+          failure = error;
+          socket.terminate();
+          return;
         }
-      } finally {
-        if (socket.readyState === WebSocket.OPEN) socket.close();
+        const code = sourceErrorCode(error);
+        const relayCode = workerErrors.has(code) ? code : "source-failed";
+        if (sendJson(socket, { type: "error", id: task.id, code: relayCode })) finishTrack(task, { status: "failed", code });
       }
     }
   });
 }
 
-module.exports = { createPcWorkerRelay, endpointPath, runPcWorker, workerEndpoint };
+async function runPersistentPcWorker({ signal, onReady = () => {}, onRetry = () => {}, ...options }) {
+  let retryMs = 1000;
+  while (!signal?.aborted) {
+    let connectedAt;
+    try {
+      return await runPcWorker({ ...options, signal, onReady: () => {
+        connectedAt = performance.now();
+        onReady();
+      } });
+    } catch (error) {
+      if (signal?.aborted) break;
+      if (error.code !== "offline") throw error;
+      if (connectedAt !== undefined && performance.now() - connectedAt > 30_000) retryMs = 1000;
+      onRetry(retryMs);
+      try {
+        await delay(retryMs, undefined, { signal });
+      } catch (retryError) {
+        if (!signal?.aborted) throw retryError;
+        break;
+      }
+      retryMs = Math.min(retryMs * 2, 30_000);
+    }
+  }
+  return "cancelled";
+}
+
+module.exports = { createPcWorkerRelay, endpointPath, runPcWorker, runPersistentPcWorker, workerEndpoint };

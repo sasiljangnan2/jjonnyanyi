@@ -92,7 +92,7 @@ function nextTrackWrite(events) {
 }
 
 test("Lavalink authenticates, forwards DAVE voice metadata, and correlates playback events", { timeout: 8_000 }, async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { loadResult: { loadType: "track", data: { encoded: "sound", info: { title: "곡 제목" } } } });
   const handshake = once(f.events, "handshake");
   const voice = f.client.openVoice(f.guild, "voice-1");
   await voice.ready;
@@ -105,8 +105,8 @@ test("Lavalink authenticates, forwards DAVE voice metadata, and correlates playb
   });
 
   const trackWrite = nextTrackWrite(f.events);
-  let starts = 0;
-  const play = voice.play(video, "song-2", new AbortController().signal, () => starts++);
+  const startedTitles = [];
+  const play = voice.play(video, "song-2", new AbortController().signal, (title) => startedTitles.push(title));
   assert.deepEqual((await trackWrite).body.track, { encoded: "sound", userData: { srId: "song-2" } });
   assert.equal(new URL(f.requests[1].url, f.url).searchParams.get("identifier"), video);
   f.trackEvent("TrackEndEvent", "song-1", { reason: "finished" });
@@ -114,7 +114,7 @@ test("Lavalink authenticates, forwards DAVE voice metadata, and correlates playb
   f.update(4_321);
   f.trackEvent("TrackEndEvent", "song-2", { reason: "finished" });
   await play;
-  assert.equal(starts, 1);
+  assert.deepEqual(startedTitles, ["곡 제목"]);
   assert.equal(voice.position, 4321);
   await voice.close();
   assert.equal(f.gateway.at(-1).channel_id, null);

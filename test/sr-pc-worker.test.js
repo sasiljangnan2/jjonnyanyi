@@ -8,7 +8,8 @@ const { setTimeout: delay } = require("node:timers/promises");
 const { AudioPlayerStatus, createAudioPlayer, VoiceConnectionStatus } = require("@discordjs/voice");
 const { FFmpeg } = require("prism-media");
 const { WebSocketServer } = require("ws");
-const { createPcWorkerRelay, endpointPath, runPcWorker, workerEndpoint } = require("../src/sr-pc-worker");
+const { createPreparedPcAudio } = require("../src/sr-prepared-audio");
+const { createPcWorkerRelay, endpointPath, runPcWorker, runPersistentPcWorker, workerEndpoint } = require("../src/sr-pc-worker");
 
 const token = "test-only-pc-worker-token-0123456789";
 const video = "https://www.youtube.com/watch?v=qlczAisZaUE";
@@ -40,6 +41,26 @@ function playerFixture(t, maxMissedFrames = 250) {
   return { player, get frames() { return frames; } };
 }
 
+async function connectedWorker(t, endpoint, getAudio) {
+  const controller = new AbortController();
+  const ready = Promise.withResolvers();
+  const outcomes = [];
+  const statuses = [];
+  const worker = runPcWorker({ endpoint, token, signal: controller.signal, getAudio,
+    onReady: ready.resolve, onTrackStatus: (event) => {
+      statuses.push(event);
+      const { status, code } = event;
+      if (["sent", "failed", "cancelled"].includes(status)) outcomes.push({ status, ...(code ? { code } : {}) });
+    } });
+  function stop() {
+    controller.abort();
+    return worker;
+  }
+  t.after(() => stop().catch(() => {}));
+  await Promise.race([ready.promise, worker]);
+  return { outcomes, statuses, stop };
+}
+
 function sampleOpus(seconds = "0.35") {
   const sample = spawnSync(FFmpeg.getInfo().command, [
     "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
@@ -65,28 +86,35 @@ test("PC mode requires WSS with a Railway domain and rejects invalid connection 
     assert.throws(() => workerEndpoint(url), { code: "config" });
   }
   const { relay, endpoint } = await fixture(t);
-  await assert.rejects(runPcWorker({ endpoint, token: "invalid-pc-worker-token-0123456789" }), { code: "auth" });
+  await assert.rejects(runPersistentPcWorker({ endpoint, token: "invalid-pc-worker-token-0123456789", signal: t.signal }), { code: "auth" });
   assert.throws(() => relay.requireWorker(), { code: "offline" });
 });
 
-test("authenticated PC worker relays a song and disconnects without interrupting the last buffered audio", { timeout: 8_000 }, async (t) => {
+test("PC worker relays consecutive songs over the same connection and waits for more", { timeout: 8_000 }, async (t) => {
   const { relay, endpoint } = await fixture(t);
   const audio = playerFixture(t);
   const tone = sampleOpus();
-  const ready = Promise.withResolvers();
-  const worker = runPcWorker({ endpoint, token, onReady: ready.resolve, getAudio: (url, signal, consume) => {
+  let requests = 0;
+  const getAudio = createPreparedPcAudio({ getOpus: (url, signal, consume, { onTitle }) => {
     assert.equal(url, video);
+    if (++requests === 1) onTitle("\u001b[31m첫 곡\u001b[0m\r\n한글\u202e");
     return consume(Readable.from([tone]), signal);
   } });
-  await ready.promise;
+  const worker = await connectedWorker(t, endpoint, getAudio);
   await assert.rejects(runPcWorker({ endpoint, token }), { code: "busy" });
-  let starts = 0;
-  const playback = relay.play(audio.player, `${video}&list=unneeded`, new AbortController().signal, () => starts++);
-  assert.equal(await worker, "sent");
-  await playback;
-  assert.equal(starts, 1);
-  assert.ok(audio.frames >= 5);
-  assert.throws(() => relay.requireWorker(), { code: "offline" });
+  const startedTitles = [];
+  await relay.play(audio.player, `${video}&list=unneeded`, t.signal, (title) => startedTitles.push(title));
+  await relay.play(audio.player, video, t.signal, (title) => startedTitles.push(title));
+  assert.deepEqual(startedTitles, ["첫 곡 한글", null]);
+  assert.ok(audio.frames >= 30);
+  assert.deepEqual(worker.outcomes, [{ status: "sent" }, { status: "sent" }]);
+  assert.ok(worker.statuses.every(({ url }) => url === video));
+  assert.deepEqual(worker.statuses.map(({ status, title }) => [status, title]), [
+    ["loading", null], ["loading", "첫 곡 한글"], ["prepared", "첫 곡 한글"], ["sending", "첫 곡 한글"], ["sent", "첫 곡 한글"],
+    ["loading", null], ["prepared", null], ["sending", null], ["sent", null],
+  ]);
+  assert.doesNotThrow(() => relay.requireWorker());
+  assert.equal(await worker.stop(), "cancelled");
 });
 
 test("PC relay builds a startup buffer and resumes after running out of packets", { timeout: 12_000 }, async (t) => {
@@ -96,10 +124,9 @@ test("PC relay builds a startup buffer and resumes after running out of packets"
   const first = pageBoundaryAtLeast(tone, 2 * 1024);
   const buffered = pageBoundaryAtLeast(tone, 32 * 1024);
   assert.ok(first < buffered && buffered < tone.length);
-  const ready = Promise.withResolvers();
   let sentStartupBuffer = false;
   let paused = false;
-  const worker = runPcWorker({ endpoint, token, onReady: ready.resolve, getAudio: (_, signal, consume) => {
+  const worker = await connectedWorker(t, endpoint, (_, signal, consume) => {
     return consume(Readable.from((async function* () {
       yield tone.subarray(0, first);
       await delay(350, undefined, { signal });
@@ -110,53 +137,81 @@ test("PC relay builds a startup buffer and resumes after running out of packets"
       await delay(150, undefined, { signal });
       yield tone.subarray(buffered);
     })()), signal);
-  } });
-  await ready.promise;
+  });
   const starts = [];
-  const playback = relay.play(audio.player, video, new AbortController().signal, () => starts.push(sentStartupBuffer));
-  const [result] = await Promise.all([worker, playback]);
-  assert.equal(result, "sent");
+  await relay.play(audio.player, video, t.signal, () => starts.push(sentStartupBuffer));
+  assert.deepEqual(worker.outcomes, [{ status: "sent" }]);
   assert.equal(paused, true);
   assert.deepEqual(starts, [true]);
   assert.ok(audio.frames >= 210);
 });
 
-test("a source error during PC prebuffering preserves its playback error code", { timeout: 8_000 }, async (t) => {
+test("the PC worker reports source errors and continues waiting for another song", { timeout: 8_000 }, async (t) => {
   const { relay, endpoint } = await fixture(t);
   const audio = playerFixture(t);
-  const ready = Promise.withResolvers();
-  const failed = assert.rejects(runPcWorker({ endpoint, token, onReady: ready.resolve, getAudio: () => {
-    throw Object.assign(new Error("HTTP Error 429: Too Many Requests"), { tool: "yt-dlp" });
-  } }), { code: "source-limited" });
-  await ready.promise;
-  await Promise.all([
-    failed,
-    assert.rejects(relay.play(audio.player, video, new AbortController().signal,
-      () => assert.fail("The source did not send audio")), { code: "source-limited" }),
-  ]);
+  const tone = sampleOpus();
+  let attempts = 0;
+  const worker = await connectedWorker(t, endpoint, (_, signal, consume) => {
+    if (++attempts === 1) throw Object.assign(new Error("HTTP Error 429: Too Many Requests"), { tool: "yt-dlp" });
+    return consume(Readable.from([tone]), signal);
+  });
+  await assert.rejects(relay.play(audio.player, video, t.signal,
+    () => assert.fail("The source did not send audio")), { code: "source-limited" });
+  await relay.play(audio.player, video, t.signal, () => {});
+  assert.deepEqual(worker.outcomes, [{ status: "failed", code: "source-limited" }, { status: "sent" }]);
 });
 
-test("skipping on Railway aborts the PC media producer too", { timeout: 8_000 }, async (t) => {
+test("skipping cancels the first PC source without dropping the next request", { timeout: 8_000 }, async (t) => {
   const { relay, endpoint } = await fixture(t);
   const audio = playerFixture(t);
-  const ready = Promise.withResolvers();
+  const tone = sampleOpus();
   const producing = Promise.withResolvers();
   const stopped = Promise.withResolvers();
-  const worker = runPcWorker({ endpoint, token, onReady: ready.resolve, getAudio: async (_, signal, consume) => {
+  let attempts = 0;
+  const worker = await connectedWorker(t, endpoint, async (_, signal, consume) => {
+    if (++attempts > 1) return consume(Readable.from([tone]), signal);
     const stream = new PassThrough();
     signal.addEventListener("abort", () => stream.destroy(), { once: true });
     producing.resolve();
     try { await consume(stream, signal); } catch { /* cancelled */ }
     finally { stopped.resolve(signal.aborted); }
-  } });
-  await ready.promise;
+  });
   const song = new AbortController();
   const playback = relay.play(audio.player, video, song.signal, () => assert.fail("No audio was sent"));
   await producing.promise;
   song.abort();
   await assert.rejects(playback, { name: "AbortError" });
-  assert.equal(await worker, "cancelled");
+  await relay.play(audio.player, video, t.signal, () => {});
   assert.equal(await stopped.promise, true);
+  assert.deepEqual(worker.outcomes, [{ status: "cancelled" }, { status: "sent" }]);
+});
+
+test("the persistent worker reconnects after losing its socket", { timeout: 8_000 }, async (t) => {
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(server, "listening");
+  const controller = new AbortController();
+  const first = Promise.withResolvers(), second = Promise.withResolvers(), firstSocket = Promise.withResolvers();
+  const retries = [];
+  let connections = 0;
+  server.once("connection", firstSocket.resolve);
+  const worker = runPersistentPcWorker({
+    endpoint: `ws://127.0.0.1:${server.address().port}${endpointPath}`, token, signal: controller.signal,
+    onReady() { (++connections === 1 ? first : second).resolve(); },
+    onRetry(ms) { retries.push(ms); },
+  });
+  t.after(async () => {
+    controller.abort();
+    for (const connection of server.clients) connection.terminate();
+    await new Promise((resolve) => server.close(resolve));
+    await worker.catch(() => {});
+  });
+  await Promise.race([first.promise, worker]);
+  (await firstSocket.promise).terminate();
+  await Promise.race([second.promise, worker]);
+  assert.equal(connections, 2);
+  assert.deepEqual(retries, [1000]);
+  controller.abort();
+  assert.equal(await worker, "cancelled");
 });
 
 test("the worker refuses non-YouTube audio requests before opening a local media process", { timeout: 8_000 }, async (t) => {

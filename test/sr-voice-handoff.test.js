@@ -12,14 +12,21 @@ const discordVoice = require("@discordjs/voice");
 const video = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
 const otherVideo = "https://www.youtube.com/watch?v=fy5lT6w3SCI";
 
-function botFixture(backend, { pcAvailable = true } = {}) {
+function botFixture(backend, { pcAvailable = true, title, autoStart = true, hasLoseRole = false, canManageRoles = true } = {}) {
   const logs = [];
   const calls = [];
   const tracks = [];
+  const replies = [];
+  const grants = [];
+  const removals = [];
+  const timers = new Map();
+  const loseRole = { id: "lose-role", name: "꽝", editable: true };
+  const memberRoles = new Map(hasLoseRole ? [[loseRole.id, loseRole]] : []);
   const index = require.resolve("../src/index");
   const requireFromBot = createRequire(index);
   const fakeClient = class extends EventEmitter {
     user = { id: "bot-1" };
+    guilds = { fetch: async (id) => id === guild.id ? guild : null };
     async login() {}
   };
   const fakeVoice = {
@@ -46,8 +53,9 @@ function botFixture(backend, { pcAvailable = true } = {}) {
     const { promise, resolve, reject } = Promise.withResolvers();
     const cancel = () => reject(signal.reason);
     signal.addEventListener("abort", cancel, { once: true });
-    tracks.push({ url, complete: resolve, signal });
-    start();
+    const begin = () => start(title);
+    tracks.push({ url, begin, complete: resolve, signal });
+    if (autoStart) begin();
     return promise.finally(() => signal.removeEventListener("abort", cancel));
   }
   class FakeLavalink {
@@ -65,12 +73,25 @@ function botFixture(backend, { pcAvailable = true } = {}) {
     id: "voice-1", name: "음성", type: discord.ChannelType.GuildVoice,
     permissionsFor: () => ({ has: () => true }),
   };
+  const member = {
+    id: "user-1", user: { id: "user-1", tag: "requester" }, voice: { channel },
+    roles: {
+      cache: memberRoles,
+      async add(roleId) { grants.push({ userId: "user-1", roleId }); memberRoles.set(roleId, loseRole); },
+      async remove(roleId) { removals.push({ userId: "user-1", roleId }); memberRoles.delete(roleId); },
+    },
+  };
   const guild = {
     id: "guild-1", name: "테스트", channels: { cache: new Map([[channel.id, channel]]) },
     voiceStates: { cache: new Map([["user-1", { channel }]]) },
+    roles: { fetch: async (id) => id === loseRole.id ? loseRole : null },
+    members: {
+      me: { permissions: { has: (permission) => canManageRoles && permission === discord.PermissionFlagsBits.ManageRoles } },
+      fetch: async (input) => (input?.user ?? input) === member.id ? member : null,
+    },
   };
-  const member = { voice: { channel } };
-  const interaction = { guild, user: { id: "user-1" }, channelId: "text-1" };
+  const interaction = { guild, user: member.user, channelId: "text-1", options: { getString: () => video },
+    async deferReply() {}, async editReply(message) { replies.push(message); } };
   const ctx = {
     require(id) {
       if (id === "dotenv") return { config() {} };
@@ -95,15 +116,19 @@ function botFixture(backend, { pcAvailable = true } = {}) {
       return requireFromBot(id);
     },
     __dirname: dirname(index), AbortController, AbortSignal,
-    process: { env: { DISCORD_TOKEN: "test", DISCORD_CLIENT_ID: "test", DISCORD_GUILD_ID: guild.id, SR_BACKEND: backend }, on() {} },
-    console: { error: (...args) => logs.push(args) },
+    process: { env: { DISCORD_TOKEN: "test", DISCORD_CLIENT_ID: "test", DISCORD_GUILD_ID: guild.id, SR_BACKEND: backend,
+      LOSE_ROLE_ID: loseRole.id }, on() {} },
+    setTimeout(callback, ms) { const handle = {}; timers.set(handle, { callback, ms }); return handle; },
+    clearTimeout(handle) { timers.delete(handle); },
+    console: { log() {}, error: (...args) => logs.push(args) },
   };
   const api = runInNewContext(`${readFileSync(index, "utf8")}
-    ({ voiceSessions, startVoiceSession, controlSrPlayback, getSrSnapshot, cleanupVoiceSession });`, ctx, { filename: index });
+    ({ voiceSessions, startVoiceSession, handleSongRequest, controlSrPlayback, getSrSnapshot, cleanupVoiceSession });`, ctx, { filename: index });
   return {
-    api, calls, tracks, logs, guild,
+    api, calls, tracks, logs, guild, replies, grants, removals, timers, memberRoles,
     get session() { return api.voiceSessions.get(guild.id); },
     listen: () => api.startVoiceSession(interaction),
+    request: () => api.handleSongRequest(interaction),
     control: (body) => api.controlSrPlayback(guild, member, body),
     snapshot: () => api.getSrSnapshot(guild, member),
     leave: () => api.cleanupVoiceSession(guild.id),
@@ -124,6 +149,56 @@ test("the default SR backend still uses the bot's existing voice connection", as
   assert.equal(bot.session, listener);
   assert.deepEqual(bot.calls, ["local join"]);
   assert.deepEqual(bot.logs, []);
+});
+
+test("a 케인 SR title grants the requester a single five-minute role once playback starts", async (t) => {
+  const bot = botFixture("pc", { title: "케인 모음집", autoStart: false });
+  t.after(bot.leave);
+  await bot.request();
+  await flush();
+  assert.deepEqual(bot.grants, []);
+
+  bot.tracks[0].begin();
+  bot.tracks[0].begin();
+  await flush();
+  assert.deepEqual(bot.grants, [{ userId: "user-1", roleId: "lose-role" }]);
+  assert.match(bot.replies.at(-1), /신청자는 꽝 5분/);
+  assert.equal(bot.timers.size, 1);
+  const [removal] = bot.timers.values();
+  assert.equal(removal.ms, 5 * 60 * 1000);
+  await removal.callback();
+  assert.deepEqual(bot.removals, [{ userId: "user-1", roleId: "lose-role" }]);
+  assert.equal(bot.memberRoles.has("lose-role"), false);
+  assert.deepEqual(bot.logs, []);
+});
+
+test("nonmatching titles, existing roles, missing permissions and web additions don't change member roles", async (t) => {
+  for (const options of [
+    { title: "다른 곡" }, { title: "케인", hasLoseRole: true }, { title: "케인", canManageRoles: false },
+    { title: "케인", fromDashboard: true },
+  ]) {
+    const bot = botFixture("pc", options);
+    t.after(bot.leave);
+    if (options.fromDashboard) await bot.control({ action: "add", url: video });
+    else await bot.request();
+    await flush();
+    assert.equal(bot.snapshot().current.started, true);
+    assert.deepEqual(bot.grants, []);
+    assert.equal(bot.timers.size, 0);
+    assert.equal(bot.memberRoles.has("lose-role"), options.hasLoseRole ?? false);
+  }
+});
+
+test("skipping a 케인 track before playback doesn't punish the requester", async (t) => {
+  const bot = botFixture("pc", { title: "케인", autoStart: false });
+  t.after(bot.leave);
+  await bot.request();
+  await flush();
+  await bot.control({ action: "skip", id: bot.snapshot().current.id });
+  bot.tracks[0].begin();
+  await flush();
+  assert.deepEqual(bot.grants, []);
+  assert.equal(bot.timers.size, 0);
 });
 
 test("Lavalink honors dashboard queue controls and restores voice listening with its history", async (t) => {

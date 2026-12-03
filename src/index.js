@@ -1064,6 +1064,23 @@ function updateSongReply(song, message) {
   }).catch((error) => console.error("Failed to update song request:", error));
 }
 
+async function applySrTitlePenalty(guild, song, title, signal) {
+  const requester = song.interaction?.user;
+  if (!loseRoleId || !requester?.id || requester.bot || song.interaction.guild?.id !== guild.id ||
+      typeof title !== "string" || !title.normalize("NFC").includes("케인") || signal.aborted) return false;
+
+  const [member, role] = await Promise.all([
+    guild.members.fetch({ user: requester.id, force: true }).catch(() => null),
+    guild.roles.fetch(loseRoleId).catch(() => null),
+  ]);
+  if (signal.aborted || !member || !guild.members.me?.permissions.has(PermissionFlagsBits.ManageRoles) ||
+      !role?.editable || member.roles.cache.has(role.id)) return false;
+
+  await member.roles.add(role.id, "/sr 곡 제목에 케인 포함");
+  scheduleRouletteRoleRemoval(guild.id, requester.id, role.id, punishmentRoleDurationMs);
+  return true;
+}
+
 async function playSongQueue(session) {
   session.musicActive = true;
   const closeSignal = session.closeController.signal;
@@ -1075,10 +1092,16 @@ async function playSongQueue(session) {
       session.currentSong = song;
       session.currentSongController = songController;
       try {
-        const onPlaying = () => {
+        const onPlaying = (title) => {
+          if (song.started || signal.aborted) return;
           song.started = true;
           session.playbackError = null;
           updateSongReply(song, "▶️ 재생 시작이다냥!");
+          void applySrTitlePenalty(session.guild, song, title, signal).then((applied) => {
+            if (applied && session.currentSong === song && !signal.aborted) {
+              updateSongReply(song, "▶️ 재생 시작이다냥!\n⚖️ 제목에 `케인`이 들어 있어서 신청자는 꽝 5분이다냥!");
+            }
+          }).catch((error) => console.error("Failed to apply SR title penalty:", error));
         };
         if (session.lavalink) {
           await session.lavalink.play(song.url, song.id, signal, onPlaying);

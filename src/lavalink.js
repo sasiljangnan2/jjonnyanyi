@@ -232,7 +232,7 @@ class LavalinkVoice {
       if (event.type === "TrackStartEvent" && !started) {
         started = true;
         clearTimeout(timeout);
-        onPlaying();
+        onPlaying(loaded.data.info?.title);
       } else if (event.type === "TrackEndEvent") {
         if (started && event.reason === "finished") {
           finished = true;

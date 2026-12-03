@@ -1,5 +1,6 @@
 const { spawn } = require("node:child_process");
 const { isAbsolute } = require("node:path");
+const { createInterface } = require("node:readline");
 const { pipeline } = require("node:stream/promises");
 const { setTimeout: delay } = require("node:timers/promises");
 const { AudioPlayerStatus, createAudioResource, StreamType } = require("@discordjs/voice");
@@ -7,6 +8,7 @@ const { FFmpeg } = require("prism-media");
 
 const youtubeHosts = new Set(["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"]);
 const ytDlpCommand = process.env.YTDLP_PATH?.trim() || "yt-dlp";
+const trackTitlePrefix = "__JJONNYANI_SR_TITLE__:";
 
 function normalizeYouTubeUrl(input) {
   let url;
@@ -48,6 +50,9 @@ function songPlaybackErrorMessage(error) {
       case "source-limited": return "❌ 유튜브가 PC 음원 실행기의 요청도 제한했다냥. (로그인 확인 또는 429)";
       case "tools": return "❌ PC에서 yt-dlp나 FFmpeg를 실행하지 못했다냥.";
       case "limit": return "❌ PC 음원 실행기의 재생 한도를 넘겼다냥.";
+      case "prepare-timeout": return "❌ PC에서 음원을 다 받는 데 너무 오래 걸렸다냥.";
+      case "download-reset": return "❌ 유튜브 음원 연결이 중간에 끊겼고, 다시 받아도 실패했다냥.";
+      case "temp-storage": return "❌ PC에서 임시 음원 파일을 만들거나 읽지 못했다냥.";
       case "start-timeout": return "❌ PC 음원을 받아 재생을 시작하는 데 너무 오래 걸렸다냥.";
       case "stream-stalled": return "❌ PC에서 보내던 음원이 계속 들어오지 않아 재생을 중단했다냥.";
       default: return "❌ PC에서 이 영상의 음원을 보내지 못했다냥.";
@@ -91,11 +96,16 @@ function songPlaybackErrorMessage(error) {
   return "❌ 이 영상의 소리를 재생할 수 없었다냥.";
 }
 
-function startMediaProcess(tool, command, args, stdin, signal) {
+function startMediaProcess(tool, command, args, stdin, signal, onStderrLine) {
   const child = spawn(command, args, { stdio: [stdin, "pipe", "pipe"], windowsHide: true, signal });
   let stderr = "";
   child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-2000); });
+  const recordStderr = (chunk) => { stderr = (stderr + chunk).slice(-2000); };
+  if (onStderrLine) {
+    createInterface({ input: child.stderr, crlfDelay: Infinity }).on("line", (line) => {
+      if (!onStderrLine(line)) recordStderr(`${line}\n`);
+    });
+  } else child.stderr.on("data", recordStderr);
 
   const finished = new Promise((resolve, reject) => {
     child.on("error", (error) => reject(new MediaProcessError(tool, error.code, error.message)));
@@ -195,7 +205,7 @@ async function playOpusStream(player, stream, signal, onPlaying, buffering) {
   }
 }
 
-async function streamYouTubeOpus(url, sessionSignal, consume) {
+async function streamYouTubeOpus(url, sessionSignal, consume, { onTitle } = {}) {
   sessionSignal.throwIfAborted();
   const canonicalUrl = normalizeYouTubeUrl(url);
   if (!canonicalUrl) throw new Error("Expected a YouTube video URL");
@@ -208,8 +218,16 @@ async function streamYouTubeOpus(url, sessionSignal, consume) {
       "--js-runtimes", `node:${process.execPath}`,
       "--socket-timeout", "12", "--retries", "1", "--fragment-retries", "1",
       ...(isAbsolute(ffmpeg) ? ["--ffmpeg-location", ffmpeg] : []),
+      // With --output -, yt-dlp writes the title to stderr and keeps stdout binary.
+      ...(onTitle ? ["--print", `before_dl:${trackTitlePrefix}%(title)j`, "--no-simulate"] : []),
       "--format", "bestaudio/best", "--output", "-", "--", canonicalUrl,
-    ], "ignore", signal);
+    ], "ignore", signal, onTitle && ((line) => {
+      if (!line.startsWith(trackTitlePrefix)) return false;
+      let title;
+      try { title = JSON.parse(line.slice(trackTitlePrefix.length)); } catch { return true; }
+      if (typeof title === "string") onTitle(title);
+      return true;
+    }));
     const encoder = startMediaProcess("ffmpeg", ffmpeg, [
       "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe", "-i", "pipe:0",
       "-vn", "-ac", "2", "-ar", "48000", "-c:a", "libopus", "-b:a", "96k", "-f", "opus", "pipe:1",
@@ -237,7 +255,10 @@ async function streamYouTubeOpus(url, sessionSignal, consume) {
 }
 
 function playYouTubeTrack(player, url, signal, onPlaying) {
-  return streamYouTubeOpus(url, signal, (stream, playbackSignal) => playOpusStream(player, stream, playbackSignal, onPlaying));
+  let title;
+  return streamYouTubeOpus(url, signal, (stream, playbackSignal) => {
+    return playOpusStream(player, stream, playbackSignal, () => onPlaying(title));
+  }, { onTitle(value) { title = value; } });
 }
 
 module.exports = { normalizeYouTubeUrl, playOpusStream, playYouTubeTrack, songPlaybackErrorMessage, streamYouTubeOpus };
