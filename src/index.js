@@ -114,6 +114,7 @@ const client = new Client({
 const port = Number(process.env.PORT || 3000);
 const srAdmin = createSrAdmin({
   guildId,
+  sessionSecret: token,
   getGuild: () => client.guilds.cache.get(guildId),
   snapshot: getSrSnapshot,
   control: controlSrPlayback,
@@ -1780,7 +1781,7 @@ client.on("interactionCreate", async (interaction) => {
     }
     const code = srAdmin.issue(interaction.guildId, interaction.user.id);
     await interaction.reply({
-      content: `🎵 SR 관리 화면에 아래 값을 입력해라냥. 코드는 1시간 동안 유효하다냥.\n서버 주소: https://${domain}\n연결 코드: \`${code}\``,
+      content: `🎵 SR 관리 화면에 아래 값을 한 번 입력해라냥. 코드는 1시간 안에 한 번만 쓸 수 있다냥.\n서버 주소: https://${domain}\n연결 코드: \`${code}\``,
       flags: 64,
     });
     return;

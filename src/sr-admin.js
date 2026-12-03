@@ -1,7 +1,12 @@
-const { createHash, randomBytes } = require("node:crypto");
+const { createHash, createHmac, randomBytes, timingSafeEqual } = require("node:crypto");
 const { PermissionFlagsBits } = require("discord.js");
 
 const accessLifetimeMs = 60 * 60 * 1000;
+const dayMs = 24 * 60 * 60 * 1000;
+const sessionLifetimeMs = 30 * dayMs;
+const renewWithinMs = 7 * dayMs;
+const codePattern = /^[A-Za-z0-9_-]{43}$/;
+const sessionPattern = /^sr1\.([A-Za-z0-9_-]{1,300})\.([A-Za-z0-9_-]{43})$/;
 const controlBodyLimit = 2048;
 
 class SrAdminError extends Error {
@@ -40,55 +45,95 @@ async function readControlBody(request) {
   }
 }
 
-function createSrAdmin({ guildId, getGuild, snapshot, control }) {
+function createSrAdmin({ guildId, sessionSecret, getGuild, snapshot, control, now = Date.now }) {
   const grants = new Map();
+  // Separate the SR signing key from the bot's login credential. A bot restart
+  // keeps the key stable; changing that credential invalidates old sessions.
+  const sessionKey = createHmac("sha256", sessionSecret).update("jjonnyanyi/sr-admin/session/v1").digest();
+  const sign = (encoded) => createHmac("sha256", sessionKey).update(encoded).digest("base64url");
+
+  function newSession(userId) {
+    const expiresAt = now() + sessionLifetimeMs;
+    const encoded = Buffer.from(JSON.stringify({ guildId, userId, expiresAt })).toString("base64url");
+    return { sessionToken: `sr1.${encoded}.${sign(encoded)}`, expiresAt };
+  }
+
+  function readSession(token) {
+    const match = sessionPattern.exec(token);
+    if (!match) return null;
+    const [, encoded, signature] = match;
+    if (!timingSafeEqual(Buffer.from(sign(encoded)), Buffer.from(signature))) return null;
+    try {
+      const grant = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+      if (grant.guildId === guildId && typeof grant.userId === "string" && /^\d{17,20}$/.test(grant.userId) &&
+          Number.isSafeInteger(grant.expiresAt) && grant.expiresAt > now()) return grant;
+    } catch { /* Malformed sessions are invalid. */ }
+    return null;
+  }
 
   function issue(guild, userId) {
     if (guild !== guildId) throw new SrAdminError(403, "설정된 서버에서만 연결할 수 있다냥.");
 
     for (const [hash, grant] of grants) {
-      if (grant.userId === userId || grant.expiresAt <= Date.now()) grants.delete(hash);
+      if (grant.userId === userId || grant.expiresAt <= now()) grants.delete(hash);
     }
     const code = randomBytes(32).toString("base64url");
-    const expiresAt = Date.now() + accessLifetimeMs;
+    const expiresAt = now() + accessLifetimeMs;
     grants.set(hashToken(code), { userId, expiresAt });
     return code;
   }
 
-  async function authorize(request) {
-    const token = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(request.headers.authorization || "")?.[1];
-    const hash = token && hashToken(token);
-    const grant = hash && grants.get(hash);
-    if (!grant || grant.expiresAt <= Date.now()) {
+  const invalidGrant = () => new SrAdminError(401, "연결이 만료됐거나 코드가 잘못됐습니다. /sr관리에서 다시 발급해 주세요.");
+
+  async function authorize(request, exchange) {
+    const token = /^Bearer ([A-Za-z0-9_.-]{1,350})$/.exec(request.headers.authorization || "")?.[1] ?? "";
+    const hash = codePattern.test(token) ? hashToken(token) : null;
+    const signed = !exchange && readSession(token);
+    const grant = signed || (hash && grants.get(hash));
+    if (!grant || grant.expiresAt <= now()) {
       if (hash) grants.delete(hash);
-      throw new SrAdminError(401, "연결 코드가 잘못됐거나 만료됐습니다. /sr관리에서 다시 발급해 주세요.");
+      throw invalidGrant();
     }
     const guild = getGuild();
     if (!guild?.available) throw new SrAdminError(503, "봇이 디스코드 서버에 연결 중입니다.");
-    const member = guild.members.cache.get(grant.userId)
-      ?? await guild.members.fetch(grant.userId).catch(() => null);
+    const renew = signed && grant.expiresAt - now() <= renewWithinMs;
+    const force = exchange || renew || request.method === "POST";
+    let member;
+    try {
+      member = force ? await guild.members.fetch({ user: grant.userId, force: true })
+        : guild.members.cache.get(grant.userId) ?? await guild.members.fetch(grant.userId);
+    } catch (error) {
+      if (error?.status !== 404) throw new SrAdminError(503, "디스코드 관리자 권한을 지금 확인하지 못했습니다.");
+    }
     if (!member?.permissions.has(PermissionFlagsBits.Administrator)) {
-      grants.delete(hash);
+      if (hash) grants.delete(hash);
       throw new SrAdminError(403, "디스코드 관리자 권한이 필요합니다.");
     }
-    return { guild, member, expiresAt: grant.expiresAt };
+    if (exchange) {
+      if (grants.get(hash) !== grant || grant.expiresAt <= now()) throw invalidGrant();
+      grants.delete(hash);
+    }
+    const session = exchange || renew ? newSession(grant.userId) : { expiresAt: grant.expiresAt };
+    return { guild, member, session };
   }
 
   async function handle(request, response) {
     try {
+      const exchange = request.url === "/api/sr/session" && request.method === "POST";
       if (
+        !exchange &&
         (request.url !== "/api/sr/state" || request.method !== "GET") &&
         (request.url !== "/api/sr/control" || request.method !== "POST")
       ) {
         throw new SrAdminError(404, "요청한 기능이 없습니다.");
       }
-      const { guild, member, expiresAt } = await authorize(request);
-      if (request.method === "GET") {
-        sendJson(response, 200, { ...snapshot(guild, member), expiresAt });
+      const { guild, member, session } = await authorize(request, exchange);
+      if (exchange || request.method === "GET") {
+        sendJson(response, 200, { ...snapshot(guild, member), ...session });
         return;
       }
       const result = await control(guild, member, await readControlBody(request));
-      sendJson(response, 200, { ...result, ...snapshot(guild, member), expiresAt });
+      sendJson(response, 200, { ...result, ...snapshot(guild, member), ...session });
     } catch (error) {
       if (error instanceof SrAdminError) {
         sendJson(response, error.status, { error: error.message });
