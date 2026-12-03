@@ -86,6 +86,7 @@ const voiceSessions = new Map();
 const closingLavalinkPlayers = new Map();
 const srBackend = process.env.SR_BACKEND?.trim().toLowerCase();
 const useLavalinkForSr = srBackend === "lavalink";
+const srWebsiteUrl = "https://jjonnyanyi-sr.ssawaul.chatgpt.site";
 let lavalinkClient;
 const recentVoiceCommands = new Map();
 const songQueueLimit = 20;
@@ -224,6 +225,10 @@ const commands = [
       .setDescription("신청할 유튜브 영상 링크")
       .setMaxLength(500)
       .setRequired(true))
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName("sr웹")
+    .setDescription("쫀냥이 SR 관리 사이트 링크를 보여준다냥!")
     .toJSON(),
   new SlashCommandBuilder()
     .setName("sr관리")
@@ -1766,6 +1771,18 @@ client.on("interactionCreate", async (interaction) => {
 
   if (interaction.commandName === "sr") {
     await handleSongRequest(interaction);
+    return;
+  }
+
+  if (interaction.commandName === "sr웹") {
+    if (interaction.guildId !== guildId) {
+      await interaction.reply({ content: "❌ 쫀냥이가 설정된 서버에서만 쓸 수 있다냥.", flags: 64 });
+      return;
+    }
+    await interaction.reply({
+      content: `🎵 [쫀냥이 SR 관리 페이지](${srWebsiteUrl})\n접근 권한이 있는 ChatGPT 계정으로 열어라냥. 처음 연결하는 서버 관리자는 \`/sr관리\`에서 코드를 받아라냥.`,
+      flags: 64,
+    });
     return;
   }
 

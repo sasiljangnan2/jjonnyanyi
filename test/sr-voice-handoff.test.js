@@ -123,7 +123,7 @@ function botFixture(backend, { pcAvailable = true, title, autoStart = true, hasL
     console: { log() {}, error: (...args) => logs.push(args) },
   };
   const api = runInNewContext(`${readFileSync(index, "utf8")}
-    ({ voiceSessions, startVoiceSession, handleSongRequest, controlSrPlayback, getSrSnapshot, cleanupVoiceSession });`, ctx, { filename: index });
+    ({ client, commands, voiceSessions, startVoiceSession, handleSongRequest, controlSrPlayback, getSrSnapshot, cleanupVoiceSession });`, ctx, { filename: index });
   return {
     api, calls, tracks, logs, guild, replies, grants, removals, timers, memberRoles,
     get session() { return api.voiceSessions.get(guild.id); },
@@ -134,6 +134,30 @@ function botFixture(backend, { pcAvailable = true, title, autoStart = true, hasL
     leave: () => api.cleanupVoiceSession(guild.id),
   };
 }
+
+test("/sr웹 privately shares the management site URL without issuing an admin code", async () => {
+  const { api, guild } = botFixture();
+  const command = api.commands.find(({ name }) => name === "sr웹");
+  assert.ok(command);
+  assert.equal(command.default_member_permissions, undefined);
+
+  const [onInteraction] = api.client.listeners("interactionCreate");
+  const interaction = {
+    isChatInputCommand: () => true,
+    commandName: "sr웹",
+    guildId: guild.id,
+  };
+  let reply;
+  await onInteraction({ ...interaction, reply: async (message) => { reply = message; } });
+  assert.equal(reply.flags, discord.MessageFlags.Ephemeral);
+  assert.match(reply.content, /\]\(https:\/\/jjonnyanyi-sr\.ssawaul\.chatgpt\.site\)/);
+  assert.match(reply.content, /`\/sr관리`/);
+  assert.doesNotMatch(reply.content, /연결 코드:|up\.railway\.app/);
+
+  await onInteraction({ ...interaction, guildId: "other-guild", reply: async (message) => { reply = message; } });
+  assert.equal(reply.flags, discord.MessageFlags.Ephemeral);
+  assert.doesNotMatch(reply.content, /https:\/\//);
+});
 
 test("the default SR backend still uses the bot's existing voice connection", async (t) => {
   const bot = botFixture();
