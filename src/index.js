@@ -232,6 +232,10 @@ const commands = [
     .setDescription("쫀냥이 SR 관리 사이트 링크를 보여준다냥!")
     .toJSON(),
   new SlashCommandBuilder()
+    .setName("sr연결")
+    .setDescription("웹에서 곡을 조작할 수 있게 내 연결 코드를 발급한다냥!")
+    .toJSON(),
+  new SlashCommandBuilder()
     .setName("sr관리")
     .setDescription("SR 관리 사이트에 연결할 코드를 발급한다냥!")
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
@@ -1160,21 +1164,38 @@ function getSrPlaybackSnapshot(session) {
   };
 }
 
-function getSrSnapshot(guild, member) {
+function getSrWebControls(session, member, scope) {
+  const requesterChannel = member.voice.channel;
+  const channelId = getVoiceSessionChannelId(session);
+  const inVoice = requesterChannel?.type === ChannelType.GuildVoice;
+  const sameChannel = inVoice && requesterChannel.id === channelId;
+  return scope === "admin"
+    ? { scope, add: Boolean(channelId || inVoice), queue: true, stop: true }
+    : { scope, add: inVoice && (!session || sameChannel), queue: sameChannel, stop: false };
+}
+
+function getSrSnapshot(guild, member, scope = "admin") {
   const session = voiceSessions.get(guild.id);
   const voiceChannel = guild.channels.cache.get(getVoiceSessionChannelId(session));
   const requesterChannel = member.voice.channel;
+  const controls = getSrWebControls(session, member, scope);
   return {
     ...getSrPlaybackSnapshot(session),
+    controls,
     serverName: guild.name,
-    voiceChannel: voiceChannel?.name ?? null,
+    voiceChannel: controls.queue ? voiceChannel?.name ?? null : null,
     requesterChannel: requesterChannel?.type === ChannelType.GuildVoice ? requesterChannel.name : null,
-    playbackError: session?.playbackError ?? null,
+    playbackError: controls.queue ? session?.playbackError ?? null : null,
   };
 }
 
-async function controlSrPlayback(guild, member, body) {
+async function controlSrPlayback(guild, member, body, scope = "admin") {
   let session = voiceSessions.get(guild.id);
+  const sameChannelRequired = () => new SrAdminError(409, "음성 채널에 들어가 주세요. 쫀냥이가 이미 음성 채널에 있다면 같은 채널에 있어야 합니다.");
+  if (scope === "member") {
+    const controls = getSrWebControls(session, member, scope);
+    if (body.action === "add" ? !controls.add : !controls.queue) throw sameChannelRequired();
+  }
   switch (body.action) {
     case "add": {
       const url = typeof body.url === "string" && normalizeYouTubeUrl(body.url);
@@ -1200,6 +1221,7 @@ async function controlSrPlayback(guild, member, body) {
         if (["lavalink", "sr-pc-worker"].includes(error.tool)) throw new SrAdminError(503, songPlaybackErrorMessage(error));
         throw error;
       }
+      if (scope === "member" && !getSrWebControls(session, member, scope).add) throw sameChannelRequired();
       const position = enqueueSong(session, url);
       if (position === null) throw new SrAdminError(409, "대기열이 가득 찼습니다.");
       return { message: position ? `대기열 ${position}번째에 추가했습니다.` : "재생을 준비합니다." };
@@ -1220,6 +1242,7 @@ async function controlSrPlayback(guild, member, body) {
       return { message: "대기열에서 곡을 삭제했습니다." };
     }
     case "stop": {
+      if (scope !== "admin") throw new SrAdminError(403, "전체 정지는 서버 관리자만 할 수 있습니다.");
       if (session) {
         for (const song of session.songs) updateSongReply(song, "⏹️ 관리 화면에서 대기열을 비웠다냥.");
         session.songs.length = 0;
@@ -1787,14 +1810,19 @@ client.on("interactionCreate", async (interaction) => {
       return;
     }
     await interaction.reply({
-      content: `🎵 [쫀냥이 SR 관리 페이지](${srWebsiteUrl})\n현재 곡과 대기열을 볼 수 있다냥. 웹에서 곡을 조작하려면 서버 관리자가 \`/sr관리\`에서 코드를 받아라냥.`,
+      content: `🎵 [쫀냥이 SR 관리 페이지](${srWebsiteUrl})\n곡 목록은 누구나 볼 수 있다냥. 웹에서 곡을 조작하려면 \`/sr연결\`, 전체 정지 같은 관리자 기능은 \`/sr관리\`로 연결해라냥.`,
       flags: 64,
     });
     return;
   }
 
-  if (interaction.commandName === "sr관리") {
-    if (!isAdminInteraction(interaction) || interaction.guildId !== guildId) {
+  if (interaction.commandName === "sr관리" || interaction.commandName === "sr연결") {
+    const adminConnection = interaction.commandName === "sr관리";
+    if (interaction.guildId !== guildId) {
+      await interaction.reply({ content: "❌ 쫀냥이가 설정된 서버에서만 쓸 수 있다냥.", flags: 64 });
+      return;
+    }
+    if (adminConnection && !isAdminInteraction(interaction)) {
       await interaction.reply({ content: "❌ 서버 관리자만 쓸 수 있다냥.", flags: 64 });
       return;
     }
@@ -1803,9 +1831,9 @@ client.on("interactionCreate", async (interaction) => {
       await interaction.reply({ content: "❌ Railway에서 공개 도메인을 만든 다음 다시 실행해라냥.", flags: 64 });
       return;
     }
-    const code = srAdmin.issue(interaction.guildId, interaction.user.id);
+    const code = srAdmin.issue(interaction.guildId, interaction.user.id, adminConnection ? "admin" : "member");
     await interaction.reply({
-      content: `🎵 SR 관리 화면에 아래 값을 한 번 입력해라냥. 코드는 1시간 안에 한 번만 쓸 수 있다냥.\n서버 주소: https://${domain}\n연결 코드: \`${code}\``,
+      content: `🎵 [SR 사이트](${srWebsiteUrl})의 ${adminConnection ? "관리자" : "멤버"} 연결에 아래 값을 입력해라냥. 코드는 1시간 안에 한 번만 쓸 수 있으니 공유하지 마라냥.\n서버 주소: https://${domain}\n연결 코드: \`${code}\``,
       flags: 64,
     });
     return;

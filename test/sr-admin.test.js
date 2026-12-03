@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { createHmac } = require("node:crypto");
 const { once } = require("node:events");
 const { createServer } = require("node:http");
 const { test } = require("node:test");
@@ -8,23 +9,25 @@ const { createSrAdmin } = require("../src/sr-admin");
 const guildId = "111111111111111111";
 const userId = "222222222222222222";
 const dayMs = 24 * 60 * 60 * 1000;
+const testSecret = "local-only-sr-admin-test-secret";
 
 async function fixture(t) {
   let time = Date.now();
   let admin = true;
+  let inGuild = true;
   let controlCount = 0;
   const hasPermission = (permission) => admin && permission === PermissionFlagsBits.Administrator;
   const member = { id: userId, permissions: { has: hasPermission } };
   function api(guild = guildId) {
     return createSrAdmin({
-      guildId: guild, sessionSecret: "local-only-sr-admin-test-secret", now: () => time,
+      guildId: guild, sessionSecret: testSecret, now: () => time,
       getGuild: () => ({ available: true, members: {
-        cache: new Map([[userId, member]]),
-        async fetch(input) { assert.equal(input?.user ?? input, userId); return member; },
+        cache: new Map(inGuild ? [[userId, member]] : []),
+        async fetch(input) { assert.equal(input?.user ?? input, userId); return inGuild ? member : null; },
       } }),
       view: () => ({ current: null, queue: [{ id: "track-1", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }], queueLimit: 20 }),
-      snapshot: () => ({ serverName: "test", current: null, queue: [] }),
-      control: async () => { controlCount++; return { message: "ok" }; },
+      snapshot: (_guild, _member, scope) => ({ serverName: "test", current: null, queue: [], scope }),
+      control: async (_guild, _member, body, scope) => { controlCount++; return { message: `${scope}:${body.action}` }; },
     });
   }
 
@@ -34,10 +37,17 @@ async function fixture(t) {
   await once(server, "listening");
   t.after(() => new Promise((resolve) => server.close(resolve)));
   return {
-    issue() { return serverApi.issue(guildId, userId); },
+    issue(scope) { return serverApi.issue(guildId, userId, scope); },
     replaceBot(guild) { serverApi = api(guild); },
     advance(ms) { time += ms; },
     removeAdmin() { admin = false; },
+    leaveGuild() { inGuild = false; },
+    legacyAdminToken() {
+      const body = Buffer.from(JSON.stringify({ guildId, userId, expiresAt: time + 30 * dayMs })).toString("base64url");
+      const key = createHmac("sha256", testSecret).update("jjonnyanyi/sr-admin/session/v1").digest();
+      const signature = createHmac("sha256", key).update(body).digest("base64url");
+      return `sr1.${body}.${signature}`;
+    },
     get controlCount() { return controlCount; },
     async call(path, token, method = "GET", body) {
       const response = await fetch(`http://127.0.0.1:${server.address().port}/api/sr/${path}`, {
@@ -102,4 +112,38 @@ test("a remembered browser cannot control the bot after its Discord admin permis
   assert.equal((await f.call("state", sessionToken)).status, 403);
   assert.equal((await f.call("control", sessionToken, "POST", { action: "skip" })).status, 403);
   assert.equal(f.controlCount, 1);
+});
+
+test("a verified Discord member can only add, remove and skip, including after renewing", async (t) => {
+  const f = await fixture(t);
+  f.removeAdmin();
+  const code = f.issue("member");
+  assert.equal((await f.call("control", code, "POST", { action: "skip" })).status, 401);
+  const redeemed = await f.call("session", code, "POST");
+  assert.equal(redeemed.status, 200);
+  assert.equal(redeemed.data.scope, "member");
+  assert.equal((await f.call("session", code, "POST")).status, 401);
+  for (const action of ["add", "remove", "skip"]) {
+    const result = await f.call("control", redeemed.data.sessionToken, "POST", { action });
+    assert.equal(result.status, 200);
+    assert.equal(result.data.message, `member:${action}`);
+  }
+  assert.equal((await f.call("control", redeemed.data.sessionToken, "POST", { action: "stop" })).status, 403);
+  f.advance(24 * dayMs);
+  const renewed = await f.call("state", redeemed.data.sessionToken);
+  assert.notEqual(renewed.data.sessionToken, redeemed.data.sessionToken);
+  assert.equal(renewed.data.scope, "member");
+  assert.equal((await f.call("control", renewed.data.sessionToken, "POST", { action: "stop" })).status, 403);
+  f.leaveGuild();
+  assert.equal((await f.call("control", renewed.data.sessionToken, "POST", { action: "add" })).status, 403);
+  assert.equal((await f.call("view")).status, 200);
+  assert.equal(f.controlCount, 3);
+});
+
+test("previously issued admin sessions still require admin permission", async (t) => {
+  const f = await fixture(t);
+  const token = f.legacyAdminToken();
+  assert.equal((await f.call("control", token, "POST", { action: "stop" })).data.message, "admin:stop");
+  f.removeAdmin();
+  assert.equal((await f.call("control", token, "POST", { action: "stop" })).status, 403);
 });

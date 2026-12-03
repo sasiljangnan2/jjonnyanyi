@@ -117,7 +117,7 @@ function botFixture(backend, { pcAvailable = true, title, autoStart = true, hasL
     },
     __dirname: dirname(index), AbortController, AbortSignal,
     process: { env: { DISCORD_TOKEN: "test", DISCORD_CLIENT_ID: "test", DISCORD_GUILD_ID: guild.id, SR_BACKEND: backend,
-      LOSE_ROLE_ID: loseRole.id }, on() {} },
+      LOSE_ROLE_ID: loseRole.id, RAILWAY_PUBLIC_DOMAIN: "sr-test.up.railway.app" }, on() {} },
     setTimeout(callback, ms) { const handle = {}; timers.set(handle, { callback, ms }); return handle; },
     clearTimeout(handle) { timers.delete(handle); },
     console: { log() {}, error: (...args) => logs.push(args) },
@@ -125,12 +125,12 @@ function botFixture(backend, { pcAvailable = true, title, autoStart = true, hasL
   const api = runInNewContext(`${readFileSync(index, "utf8")}
     ({ client, commands, voiceSessions, startVoiceSession, handleSongRequest, controlSrPlayback, getSrSnapshot, cleanupVoiceSession });`, ctx, { filename: index });
   return {
-    api, calls, tracks, logs, guild, replies, grants, removals, timers, memberRoles,
+    api, calls, tracks, logs, guild, member, replies, grants, removals, timers, memberRoles,
     get session() { return api.voiceSessions.get(guild.id); },
     listen: () => api.startVoiceSession(interaction),
     request: () => api.handleSongRequest(interaction),
-    control: (body) => api.controlSrPlayback(guild, member, body),
-    snapshot: () => api.getSrSnapshot(guild, member),
+    control: (body, scope) => api.controlSrPlayback(guild, member, body, scope),
+    snapshot: (scope) => api.getSrSnapshot(guild, member, scope),
     leave: () => api.cleanupVoiceSession(guild.id),
   };
 }
@@ -173,6 +173,56 @@ test("the default SR backend still uses the bot's existing voice connection", as
   assert.equal(bot.session, listener);
   assert.deepEqual(bot.calls, ["local join"]);
   assert.deepEqual(bot.logs, []);
+});
+
+test("server members receive a separate one-time SR code without admin permissions", async () => {
+  const { api, guild, member } = botFixture();
+  const memberCommand = api.commands.find(({ name }) => name === "sr연결");
+  assert.ok(memberCommand);
+  assert.equal(memberCommand.default_member_permissions, undefined);
+  const [onInteraction] = api.client.listeners("interactionCreate");
+  let reply;
+  const interaction = {
+    isChatInputCommand: () => true, guildId: guild.id, user: member.user,
+    memberPermissions: { has: () => false }, reply: async (message) => { reply = message; },
+  };
+  await onInteraction({ ...interaction, commandName: "sr연결" });
+  assert.equal(reply.flags, discord.MessageFlags.Ephemeral);
+  assert.match(reply.content, /연결 코드: `[A-Za-z0-9_-]{43}`/);
+  await onInteraction({ ...interaction, commandName: "sr관리" });
+  assert.match(reply.content, /서버 관리자만/);
+  assert.doesNotMatch(reply.content, /연결 코드:/);
+});
+
+test("member web controls follow the requester's current Discord voice channel", async (t) => {
+  const bot = botFixture("pc");
+  t.after(bot.leave);
+  const channel = bot.member.voice.channel;
+  bot.member.voice.channel = null;
+  await assert.rejects(bot.control({ action: "add", url: video }, "member"), { status: 409 });
+
+  bot.member.voice.channel = channel;
+  await bot.control({ action: "add", url: video }, "member");
+  await flush();
+  await bot.control({ action: "add", url: otherVideo }, "member");
+  const { current, queue } = bot.snapshot("member");
+  assert.equal(bot.snapshot("member").controls.queue, true);
+
+  bot.member.voice.channel = { ...channel, id: "other-voice" };
+  assert.equal(bot.snapshot("member").controls.queue, false);
+  assert.equal(bot.snapshot("member").voiceChannel, null);
+  await assert.rejects(bot.control({ action: "add", url: otherVideo }, "member"), { status: 409 });
+  await assert.rejects(bot.control({ action: "skip", id: current.id }, "member"), { status: 409 });
+  await assert.rejects(bot.control({ action: "remove", id: queue[0].id }, "member"), { status: 409 });
+  assert.equal(bot.snapshot("member").queue.length, 1);
+  assert.equal(bot.tracks[0].signal.aborted, false);
+
+  bot.member.voice.channel = channel;
+  await assert.rejects(bot.control({ action: "stop" }, "member"), { status: 403 });
+  await bot.control({ action: "remove", id: queue[0].id }, "member");
+  await bot.control({ action: "skip", id: current.id }, "member");
+  assert.equal(bot.snapshot("member").queue.length, 0);
+  assert.equal(bot.tracks[0].signal.aborted, true);
 });
 
 test("a 케인 SR title grants the requester a single five-minute role once playback starts", async (t) => {
