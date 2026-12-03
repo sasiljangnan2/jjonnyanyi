@@ -1,4 +1,5 @@
 const { createHash, randomBytes, timingSafeEqual } = require("node:crypto");
+const { once } = require("node:events");
 const { PassThrough } = require("node:stream");
 const WebSocket = require("ws");
 const { normalizeYouTubeUrl, playOpusStream, streamYouTubeOpus } = require("./song-requests");
@@ -6,6 +7,9 @@ const { normalizeYouTubeUrl, playOpusStream, streamYouTubeOpus } = require("./so
 const endpointPath = "/api/sr-pc/v1";
 const headerSize = 16;
 const chunkSize = 16 * 1024;
+// A few seconds of 96 kbps Opus; keep this below the pipe's high-water mark.
+const startupBufferBytes = 32 * 1024;
+const startupTimeoutMs = 45_000;
 const byteLimit = 24 * 1024 * 1024;
 const tokenPattern = /^[A-Za-z0-9_-]{32,128}$/;
 const workerErrors = new Set(["source-limited", "tools", "source-failed"]);
@@ -67,15 +71,30 @@ function createPcWorkerRelay(server, rawToken) {
     active = job;
     const signal = AbortSignal.any([sessionSignal, job.controller.signal]);
     const timer = setTimeout(() => job.controller.abort(new PcWorkerError("limit")), 30 * 60 * 1000);
+    const startupTimer = setTimeout(() => job.controller.abort(new PcWorkerError("start-timeout")), startupTimeoutMs);
     timer.unref();
+    startupTimer.unref();
     try {
       const canonicalUrl = normalizeYouTubeUrl(url);
       if (!canonicalUrl) throw new PcWorkerError("source-failed");
       if (!sendJson(job.socket, { type: "play", id: job.id, url: canonicalUrl })) throw new PcWorkerError("offline");
-      await playOpusStream(player, job.audio, signal, onPlaying);
-      if (!job.finished) throw new PcWorkerError("source-failed");
+      try {
+        await once(job.audio, "sr-buffer-ready", { signal });
+      } catch (error) {
+        signal.throwIfAborted();
+        throw error;
+      }
+      await playOpusStream(player, job.audio, signal, () => {
+        clearTimeout(startupTimer);
+        onPlaying();
+      }, {
+        sourceFinished: () => job.finished,
+        onStalled: () => job.controller.abort(new PcWorkerError("stream-stalled")),
+      });
+      if (!job.finished) throw new PcWorkerError("stream-stalled");
     } finally {
       clearTimeout(timer);
+      clearTimeout(startupTimer);
       active = null;
       job.audio.destroy();
       if (!job.finished) sendJson(job.socket, { type: "cancel", id: job.id });
@@ -91,6 +110,7 @@ function createPcWorkerRelay(server, rawToken) {
       if (message.type === "end") {
         job.finished = true;
         job.audio.end();
+        job.audio.emit("sr-buffer-ready");
       } else if (message.type === "error") {
         job.finished = true;
         job.controller.abort(new PcWorkerError(workerErrors.has(message.code) ? message.code : "source-failed"));
@@ -103,6 +123,7 @@ function createPcWorkerRelay(server, rawToken) {
       job.controller.abort(new PcWorkerError("source-failed"));
       return;
     }
+    const needStartupBuffer = job.received < startupBufferBytes;
     job.received += data.length - headerSize;
     if (job.received > byteLimit) {
       job.controller.abort(new PcWorkerError("limit"));
@@ -117,6 +138,7 @@ function createPcWorkerRelay(server, rawToken) {
       job.waitingDrain = true;
       job.audio.once("drain", ack);
     }
+    if (needStartupBuffer && job.received >= startupBufferBytes) job.audio.emit("sr-buffer-ready");
   }
 
   function onUpgrade(request, socket, head) {

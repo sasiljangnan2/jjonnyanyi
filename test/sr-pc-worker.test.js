@@ -4,7 +4,8 @@ const { once } = require("node:events");
 const { createServer } = require("node:http");
 const { PassThrough, Readable } = require("node:stream");
 const { test } = require("node:test");
-const { createAudioPlayer, VoiceConnectionStatus } = require("@discordjs/voice");
+const { setTimeout: delay } = require("node:timers/promises");
+const { AudioPlayerStatus, createAudioPlayer, VoiceConnectionStatus } = require("@discordjs/voice");
 const { FFmpeg } = require("prism-media");
 const { WebSocketServer } = require("ws");
 const { createPcWorkerRelay, endpointPath, runPcWorker, workerEndpoint } = require("../src/sr-pc-worker");
@@ -24,9 +25,9 @@ async function fixture(t) {
   return { relay, endpoint: `ws://127.0.0.1:${server.address().port}${endpointPath}` };
 }
 
-function playerFixture(t) {
+function playerFixture(t, maxMissedFrames = 250) {
   let frames = 0;
-  const player = createAudioPlayer();
+  const player = createAudioPlayer({ behaviors: { maxMissedFrames } });
   player.on("error", () => {});
   const subscription = player.subscribe({
     state: { status: VoiceConnectionStatus.Ready },
@@ -39,13 +40,23 @@ function playerFixture(t) {
   return { player, get frames() { return frames; } };
 }
 
-function sampleOpus() {
+function sampleOpus(seconds = "0.35") {
   const sample = spawnSync(FFmpeg.getInfo().command, [
     "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-    "-t", "0.35", "-c:a", "libopus", "-f", "opus", "pipe:1",
+    "-t", seconds, "-c:a", "libopus", "-b:a", "96k", "-vbr", "off", "-f", "opus", "pipe:1",
   ], { windowsHide: true, timeout: 5000 });
   assert.equal(sample.status, 0, sample.stderr?.toString());
   return sample.stdout;
+}
+
+function pageBoundaryAtLeast(ogg, minBytes) {
+  let end = 0;
+  while (end < minBytes && end < ogg.length) {
+    assert.equal(ogg.toString("ascii", end, end + 4), "OggS");
+    const payload = end + 27 + ogg[end + 26];
+    end = payload + ogg.subarray(end + 27, payload).reduce((total, size) => total + size, 0);
+  }
+  return end;
 }
 
 test("PC mode requires WSS with a Railway domain and rejects invalid connection keys", { timeout: 8_000 }, async (t) => {
@@ -76,6 +87,53 @@ test("authenticated PC worker relays a song and disconnects without interrupting
   assert.equal(starts, 1);
   assert.ok(audio.frames >= 5);
   assert.throws(() => relay.requireWorker(), { code: "offline" });
+});
+
+test("PC relay builds a startup buffer and resumes after running out of packets", { timeout: 12_000 }, async (t) => {
+  const { relay, endpoint } = await fixture(t);
+  const audio = playerFixture(t, 50);
+  const tone = sampleOpus("4.4");
+  const first = pageBoundaryAtLeast(tone, 2 * 1024);
+  const buffered = pageBoundaryAtLeast(tone, 32 * 1024);
+  assert.ok(first < buffered && buffered < tone.length);
+  const ready = Promise.withResolvers();
+  let sentStartupBuffer = false;
+  let paused = false;
+  const worker = runPcWorker({ endpoint, token, onReady: ready.resolve, getAudio: (_, signal, consume) => {
+    return consume(Readable.from((async function* () {
+      yield tone.subarray(0, first);
+      await delay(350, undefined, { signal });
+      sentStartupBuffer = true;
+      yield tone.subarray(first, buffered);
+      await once(audio.player, AudioPlayerStatus.Paused, { signal });
+      paused = true;
+      await delay(150, undefined, { signal });
+      yield tone.subarray(buffered);
+    })()), signal);
+  } });
+  await ready.promise;
+  const starts = [];
+  const playback = relay.play(audio.player, video, new AbortController().signal, () => starts.push(sentStartupBuffer));
+  const [result] = await Promise.all([worker, playback]);
+  assert.equal(result, "sent");
+  assert.equal(paused, true);
+  assert.deepEqual(starts, [true]);
+  assert.ok(audio.frames >= 210);
+});
+
+test("a source error during PC prebuffering preserves its playback error code", { timeout: 8_000 }, async (t) => {
+  const { relay, endpoint } = await fixture(t);
+  const audio = playerFixture(t);
+  const ready = Promise.withResolvers();
+  const failed = assert.rejects(runPcWorker({ endpoint, token, onReady: ready.resolve, getAudio: () => {
+    throw Object.assign(new Error("HTTP Error 429: Too Many Requests"), { tool: "yt-dlp" });
+  } }), { code: "source-limited" });
+  await ready.promise;
+  await Promise.all([
+    failed,
+    assert.rejects(relay.play(audio.player, video, new AbortController().signal,
+      () => assert.fail("The source did not send audio")), { code: "source-limited" }),
+  ]);
 });
 
 test("skipping on Railway aborts the PC media producer too", { timeout: 8_000 }, async (t) => {

@@ -48,6 +48,8 @@ function songPlaybackErrorMessage(error) {
       case "source-limited": return "❌ 유튜브가 PC 음원 실행기의 요청도 제한했다냥. (로그인 확인 또는 429)";
       case "tools": return "❌ PC에서 yt-dlp나 FFmpeg를 실행하지 못했다냥.";
       case "limit": return "❌ PC 음원 실행기의 재생 한도를 넘겼다냥.";
+      case "start-timeout": return "❌ PC 음원을 받아 재생을 시작하는 데 너무 오래 걸렸다냥.";
+      case "stream-stalled": return "❌ PC에서 보내던 음원이 계속 들어오지 않아 재생을 중단했다냥.";
       default: return "❌ PC에서 이 영상의 음원을 보내지 못했다냥.";
     }
   }
@@ -148,12 +150,47 @@ function playResource(player, resource, signal, onPlaying) {
   });
 }
 
-async function playOpusStream(player, stream, signal, onPlaying) {
+function watchOpusBuffer(player, resource, { sourceFinished, onStalled }) {
+  const packets = resource.playStream;
+  let emptySince;
+  let pausedSince;
+  const timer = setInterval(() => {
+    const { status, resource: current } = player.state;
+    if (current !== resource) return;
+    const now = performance.now();
+    const draining = sourceFinished() || packets.readableEnded || packets.destroyed;
+
+    if (status === AudioPlayerStatus.Paused && pausedSince !== undefined) {
+      if (draining || packets.readableLength >= 10) {
+        pausedSince = emptySince = undefined;
+        player.unpause();
+      } else if (now - pausedSince >= 12_000) {
+        onStalled();
+      }
+      return;
+    }
+
+    pausedSince = undefined;
+    if (status !== AudioPlayerStatus.Playing || draining || packets.readableLength > 0) {
+      emptySince = undefined;
+      return;
+    }
+    emptySince ??= now;
+    // Pause a temporarily empty stream before the player treats it as ended.
+    if (now - emptySince >= 200 && player.pause(true)) pausedSince = now;
+  }, 50);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
+async function playOpusStream(player, stream, signal, onPlaying, buffering) {
   signal.throwIfAborted();
   const resource = createAudioResource(stream, { inputType: StreamType.OggOpus });
+  const stopWatching = buffering && watchOpusBuffer(player, resource, buffering);
   try {
     await playResource(player, resource, signal, onPlaying);
   } finally {
+    stopWatching?.();
     if (player.state.resource === resource) player.stop(true);
   }
 }
