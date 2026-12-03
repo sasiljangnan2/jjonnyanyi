@@ -45,7 +45,7 @@ async function readControlBody(request) {
   }
 }
 
-function createSrAdmin({ guildId, sessionSecret, getGuild, snapshot, control, now = Date.now }) {
+function createSrAdmin({ guildId, sessionSecret, getGuild, view, snapshot, control, now = Date.now }) {
   const grants = new Map();
   // Separate the SR signing key from the bot's login credential. A bot restart
   // keeps the key stable; changing that credential invalidates old sessions.
@@ -119,6 +119,15 @@ function createSrAdmin({ guildId, sessionSecret, getGuild, snapshot, control, no
 
   async function handle(request, response) {
     try {
+      if (request.url === "/api/sr/view") {
+        if (request.method !== "GET") {
+          response.setHeader("Allow", "GET");
+          throw new SrAdminError(405, "곡 목록은 조회만 할 수 있습니다.");
+        }
+        if (!getGuild()?.available) throw new SrAdminError(503, "봇이 디스코드 서버에 연결 중입니다.");
+        sendJson(response, 200, view());
+        return;
+      }
       const exchange = request.url === "/api/sr/session" && request.method === "POST";
       if (
         !exchange &&

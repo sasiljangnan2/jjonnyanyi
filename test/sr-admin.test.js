@@ -22,6 +22,7 @@ async function fixture(t) {
         cache: new Map([[userId, member]]),
         async fetch(input) { assert.equal(input?.user ?? input, userId); return member; },
       } }),
+      view: () => ({ current: null, queue: [{ id: "track-1", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }], queueLimit: 20 }),
       snapshot: () => ({ serverName: "test", current: null, queue: [] }),
       control: async () => { controlCount++; return { message: "ok" }; },
     });
@@ -40,12 +41,26 @@ async function fixture(t) {
     get controlCount() { return controlCount; },
     async call(path, token, method = "GET", body) {
       const response = await fetch(`http://127.0.0.1:${server.address().port}/api/sr/${path}`, {
-        method, headers: { Authorization: `Bearer ${token}` }, body: body && JSON.stringify(body),
+        method, headers: token ? { Authorization: `Bearer ${token}` } : undefined, body: body && JSON.stringify(body),
       });
       return { status: response.status, cache: response.headers.get("Cache-Control"), data: await response.json() };
     },
   };
 }
+
+test("the public SR route shares only live playback and cannot change the queue", async (t) => {
+  const f = await fixture(t);
+  f.removeAdmin();
+  const view = await f.call("view");
+  assert.equal(view.status, 200);
+  assert.equal(view.cache, "no-store");
+  assert.deepEqual(Object.keys(view.data).sort(), ["current", "queue", "queueLimit"]);
+  assert.equal(view.data.queue[0].url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+  assert.equal((await f.call("view", null, "POST", { action: "stop" })).status, 405);
+  assert.equal((await f.call("state")).status, 401);
+  assert.equal((await f.call("control", null, "POST", { action: "stop" })).status, 401);
+  assert.equal(f.controlCount, 0);
+});
 
 test("pairing uses a short code once, and the resulting session survives a bot restart", async (t) => {
   const f = await fixture(t);

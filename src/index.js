@@ -117,6 +117,7 @@ const srAdmin = createSrAdmin({
   guildId,
   sessionSecret: token,
   getGuild: () => client.guilds.cache.get(guildId),
+  view: () => getSrPlaybackSnapshot(voiceSessions.get(guildId)),
   snapshot: getSrSnapshot,
   control: controlSrPlayback,
 });
@@ -1145,16 +1146,10 @@ function enqueueSong(session, url, interaction = null) {
   return position;
 }
 
-function getSrSnapshot(guild, member) {
-  const session = voiceSessions.get(guild.id);
+function getSrPlaybackSnapshot(session) {
   const song = session?.currentSongController?.signal.aborted ? null : session?.currentSong;
-  const voiceChannel = guild.channels.cache.get(getVoiceSessionChannelId(session));
-  const requesterChannel = member.voice.channel;
   const track = ({ id, url }) => ({ id, url });
   return {
-    serverName: guild.name,
-    voiceChannel: voiceChannel?.name ?? null,
-    requesterChannel: requesterChannel?.type === ChannelType.GuildVoice ? requesterChannel.name : null,
     current: song ? {
       ...track(song),
       started: song.started,
@@ -1162,6 +1157,18 @@ function getSrSnapshot(guild, member) {
     } : null,
     queue: (session?.songs ?? []).map(track),
     queueLimit: songQueueLimit,
+  };
+}
+
+function getSrSnapshot(guild, member) {
+  const session = voiceSessions.get(guild.id);
+  const voiceChannel = guild.channels.cache.get(getVoiceSessionChannelId(session));
+  const requesterChannel = member.voice.channel;
+  return {
+    ...getSrPlaybackSnapshot(session),
+    serverName: guild.name,
+    voiceChannel: voiceChannel?.name ?? null,
+    requesterChannel: requesterChannel?.type === ChannelType.GuildVoice ? requesterChannel.name : null,
     playbackError: session?.playbackError ?? null,
   };
 }
@@ -1780,7 +1787,7 @@ client.on("interactionCreate", async (interaction) => {
       return;
     }
     await interaction.reply({
-      content: `🎵 [쫀냥이 SR 관리 페이지](${srWebsiteUrl})\n접근 권한이 있는 ChatGPT 계정으로 열어라냥. 처음 연결하는 서버 관리자는 \`/sr관리\`에서 코드를 받아라냥.`,
+      content: `🎵 [쫀냥이 SR 관리 페이지](${srWebsiteUrl})\n현재 곡과 대기열을 볼 수 있다냥. 웹에서 곡을 조작하려면 서버 관리자가 \`/sr관리\`에서 코드를 받아라냥.`,
       flags: 64,
     });
     return;
