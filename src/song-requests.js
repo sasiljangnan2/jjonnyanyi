@@ -40,6 +40,17 @@ class MediaProcessError extends Error {
 
 function songPlaybackErrorMessage(error) {
   const message = error?.message ?? "";
+  if (error?.tool === "sr-pc-worker") {
+    switch (error.code) {
+      case "config": return "❌ PC 음원 실행기 연결 키가 설정되지 않았다냥.";
+      case "offline": return "❌ PC 음원 실행기가 연결되어 있지 않다냥. 실행기를 켜고 다시 신청해라냥.";
+      case "busy": return "❌ PC 음원 실행기가 이미 다른 곡을 보내고 있다냥.";
+      case "source-limited": return "❌ 유튜브가 PC 음원 실행기의 요청도 제한했다냥. (로그인 확인 또는 429)";
+      case "tools": return "❌ PC에서 yt-dlp나 FFmpeg를 실행하지 못했다냥.";
+      case "limit": return "❌ PC 음원 실행기의 재생 한도를 넘겼다냥.";
+      default: return "❌ PC에서 이 영상의 음원을 보내지 못했다냥.";
+    }
+  }
   if (error?.tool === "lavalink") {
     switch (error.code) {
       case "config": return "❌ Lavalink 재생 서버 주소와 비밀번호를 설정해 달라냥.";
@@ -137,37 +148,42 @@ function playResource(player, resource, signal, onPlaying) {
   });
 }
 
-async function playYouTubeTrack(player, url, sessionSignal, onPlaying) {
+async function playOpusStream(player, stream, signal, onPlaying) {
+  signal.throwIfAborted();
+  const resource = createAudioResource(stream, { inputType: StreamType.OggOpus });
+  try {
+    await playResource(player, resource, signal, onPlaying);
+  } finally {
+    if (player.state.resource === resource) player.stop(true);
+  }
+}
+
+async function streamYouTubeOpus(url, sessionSignal, consume) {
   sessionSignal.throwIfAborted();
+  const canonicalUrl = normalizeYouTubeUrl(url);
+  if (!canonicalUrl) throw new Error("Expected a YouTube video URL");
   const ffmpeg = FFmpeg.getInfo().command;
   const controller = new AbortController();
   const signal = AbortSignal.any([sessionSignal, controller.signal]);
-  let resource;
-
   try {
     const source = startMediaProcess("yt-dlp", ytDlpCommand, [
       "--ignore-config", "--no-plugin-dirs", "--no-playlist", "--no-progress",
       "--js-runtimes", `node:${process.execPath}`,
       "--socket-timeout", "12", "--retries", "1", "--fragment-retries", "1",
       ...(isAbsolute(ffmpeg) ? ["--ffmpeg-location", ffmpeg] : []),
-      "--format", "bestaudio/best", "--output", "-", "--", url,
+      "--format", "bestaudio/best", "--output", "-", "--", canonicalUrl,
     ], "ignore", signal);
     const encoder = startMediaProcess("ffmpeg", ffmpeg, [
       "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe", "-i", "pipe:0",
       "-vn", "-ac", "2", "-ar", "48000", "-c:a", "libopus", "-b:a", "96k", "-f", "opus", "pipe:1",
     ], "pipe", signal);
 
-    async function playEncodedAudio() {
-      resource = createAudioResource(encoder.child.stdout, { inputType: StreamType.OggOpus });
-      await playResource(player, resource, signal, onPlaying);
-    }
-
     try {
       await Promise.all([
         source.finished,
         encoder.finished,
         pipeline(source.child.stdout, encoder.child.stdin, { signal }),
-        playEncodedAudio(),
+        Promise.resolve().then(() => consume(encoder.child.stdout, signal)),
       ]);
     } catch (error) {
       if (error?.tool === "yt-dlp" || signal.aborted) throw error;
@@ -180,8 +196,11 @@ async function playYouTubeTrack(player, url, sessionSignal, onPlaying) {
     }
   } finally {
     controller.abort();
-    if (resource && player.state.resource === resource) player.stop(true);
   }
 }
 
-module.exports = { normalizeYouTubeUrl, playYouTubeTrack, songPlaybackErrorMessage };
+function playYouTubeTrack(player, url, signal, onPlaying) {
+  return streamYouTubeOpus(url, signal, (stream, playbackSignal) => playOpusStream(player, stream, playbackSignal, onPlaying));
+}
+
+module.exports = { normalizeYouTubeUrl, playOpusStream, playYouTubeTrack, songPlaybackErrorMessage, streamYouTubeOpus };

@@ -12,7 +12,7 @@ const discordVoice = require("@discordjs/voice");
 const video = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
 const otherVideo = "https://www.youtube.com/watch?v=fy5lT6w3SCI";
 
-function botFixture(backend) {
+function botFixture(backend, { pcAvailable = true } = {}) {
   const logs = [];
   const calls = [];
   const tracks = [];
@@ -79,6 +79,15 @@ function botFixture(backend) {
       if (id === "discord.js") return { ...discord, Client: fakeClient };
       if (id === "@discordjs/voice") return fakeVoice;
       if (id === "./lavalink") return { LavalinkClient: FakeLavalink };
+      if (id === "./sr-pc-worker") return { createPcWorkerRelay: () => ({
+        requireWorker() {
+          if (!pcAvailable) throw Object.assign(new Error("offline"), { tool: "sr-pc-worker", code: "offline" });
+        },
+        play(_player, url, signal, start) {
+          calls.push("pc play");
+          return play(url, signal, start);
+        },
+      }) };
       if (id === "./song-requests") return {
         ...requireFromBot(id),
         playYouTubeTrack: (_player, url, signal, start) => play(url, signal, start),
@@ -151,4 +160,23 @@ test("leaving during Lavalink playback cancels without rejoining for voice liste
   assert.equal(bot.session, undefined);
   assert.deepEqual(bot.calls, ["lavalink join", "lavalink leave"]);
   assert.deepEqual(bot.logs, []);
+});
+
+test("PC mode uses the existing bot voice connection, and doesn't join when the worker is offline", async (t) => {
+  const offline = botFixture("pc", { pcAvailable: false });
+  await assert.rejects(offline.control({ action: "add", url: video }), /PC 음원 실행기가 연결되어 있지 않다/);
+  assert.deepEqual(offline.calls, []);
+
+  const bot = botFixture("pc");
+  t.after(bot.leave);
+  await bot.listen();
+  const listener = bot.session;
+  await bot.control({ action: "add", url: video });
+  await flush();
+  assert.equal(bot.snapshot().current.started, true);
+  assert.deepEqual(bot.calls, ["local join", "pc play"]);
+  await bot.control({ action: "stop" });
+  await flush();
+  assert.equal(bot.tracks[0].signal.aborted, true);
+  assert.equal(bot.session, listener);
 });

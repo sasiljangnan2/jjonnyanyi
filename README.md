@@ -67,6 +67,22 @@
    Lavalink에서도 유튜브가 서버 요청을 거절할 수 있다. 연결에 실패하거나 원래 방식으로 돌아가려면
    `SR_BACKEND=ytdlp`로 바꾸고 봇을 재배포한다.
 
+### 내 PC에서 음원만 보내기 (한 곡 테스트)
+
+쫀냥이와 대기열은 Railway에서 계속 동작한다. PC 실행기가 기존 봇의 HTTPS 주소로 먼저 연결하므로
+ngrok이나 PC의 공개 포트, PC에 입력할 디스코드 토큰은 필요 없다. 실행기 한 번에 곡 하나를 시험한다.
+
+1. Railway의 기존 `jjonnyanyi` 서비스에 `SR_BACKEND=pc`와 `SR_WORKER_TOKEN`을 추가해 배포한다.
+   연결 키는 32자 이상의 무작위 영문자·숫자·`_`·`-`로 만든다. 예를 들어 로컬에서
+   `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`로 만들 수 있다.
+2. PC의 `.env`에는 `SR_WORKER_URL=https://<봇 서비스의 up.railway.app 주소>`와 Railway와 같은
+   `SR_WORKER_TOKEN`을 직접 설정한다. 키는 GitHub나 채팅에 올리지 않는다. yt-dlp가 `PATH`에
+   없다면 `YTDLP_PATH`에 실행 파일 경로를 지정한다.
+3. PC에서 `npm.cmd run sr-worker`를 실행한다. 연결 안내가 나오면 디코 음성방에서 `/sr`로 곡 하나를
+   신청한다. 음원 전송이 끝나거나 5분 동안 신청이 없으면 실행기가 종료된다. `Ctrl+C`로도 종료할 수 있다.
+4. 테스트 후 Railway의 `SR_BACKEND`를 이전 값으로 돌려 재배포할 수 있다. 실행기가 꺼져 있는 동안
+   `pc` 모드의 `/sr`은 실행기 연결이 필요하다고 안내한다. 다른 명령은 그대로 동작한다.
+
 ### 웹 관리
 
 Railway 서비스에 공개 도메인(`*.up.railway.app`)이 있으면 서버 관리자가

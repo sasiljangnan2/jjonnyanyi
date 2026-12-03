@@ -8,6 +8,7 @@ const cron = require("node-cron");
 const prism = require("prism-media");
 const { normalizeYouTubeUrl, playYouTubeTrack, songPlaybackErrorMessage } = require("./song-requests");
 const { LavalinkClient } = require("./lavalink");
+const { createPcWorkerRelay } = require("./sr-pc-worker");
 const { createSrAdmin, SrAdminError } = require("./sr-admin");
 
 const {
@@ -83,7 +84,8 @@ const voiceConversationSystemPrompt = (process.env.VOICE_CONVERSATION_SYSTEM_PRO
 const voiceTempDir = path.join(__dirname, "..", "tmp", "voice");
 const voiceSessions = new Map();
 const closingLavalinkPlayers = new Map();
-const useLavalinkForSr = process.env.SR_BACKEND?.trim().toLowerCase() === "lavalink";
+const srBackend = process.env.SR_BACKEND?.trim().toLowerCase();
+const useLavalinkForSr = srBackend === "lavalink";
 let lavalinkClient;
 const recentVoiceCommands = new Map();
 const songQueueLimit = 20;
@@ -131,6 +133,7 @@ const server = http.createServer((request, response) => {
   response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
   response.end("not found");
 });
+const pcWorkerRelay = srBackend === "pc" ? createPcWorkerRelay(server, process.env.SR_WORKER_TOKEN) : null;
 
 server.listen(port, () => {
   console.log(`HTTP health server listening on port ${port}`);
@@ -980,6 +983,7 @@ function getVoiceSessionChannelId(session) {
 }
 
 function getSongVoiceSession(guild, channelId) {
+  pcWorkerRelay?.requireWorker();
   const previous = voiceSessions.get(guild.id);
   if (!useLavalinkForSr) return previous ?? createVoiceSession(guild, channelId);
   if (previous?.lavalink) return previous;
@@ -1080,7 +1084,8 @@ async function playSongQueue(session) {
           await session.lavalink.play(song.url, song.id, signal, onPlaying);
         } else {
           await entersState(session.player, AudioPlayerStatus.Idle, signal);
-          await playYouTubeTrack(session.player, song.url, signal, onPlaying);
+          if (pcWorkerRelay) await pcWorkerRelay.play(session.player, song.url, signal, onPlaying);
+          else await playYouTubeTrack(session.player, song.url, signal, onPlaying);
         }
       } catch (error) {
         if (signal.aborted) continue;
@@ -1156,7 +1161,7 @@ async function controlSrPlayback(guild, member, body) {
         await session.ready;
         session.closeController.signal.throwIfAborted();
       } catch (error) {
-        if (error.tool === "lavalink") throw new SrAdminError(503, songPlaybackErrorMessage(error));
+        if (["lavalink", "sr-pc-worker"].includes(error.tool)) throw new SrAdminError(503, songPlaybackErrorMessage(error));
         throw error;
       }
       const position = enqueueSong(session, url);
@@ -1233,7 +1238,9 @@ async function handleSongRequest(interaction) {
     }
   } catch (error) {
     console.error("SR command failed:", error);
-    await interaction.editReply(error.tool === "lavalink" ? songPlaybackErrorMessage(error) : "❌ 음성 채널에 연결하지 못했다냥.");
+    const message = ["lavalink", "sr-pc-worker"].includes(error.tool)
+      ? songPlaybackErrorMessage(error) : "❌ 음성 채널에 연결하지 못했다냥.";
+    await interaction.editReply(message);
   }
 }
 
