@@ -1,6 +1,7 @@
 const { spawn } = require("node:child_process");
 const { isAbsolute } = require("node:path");
 const { pipeline } = require("node:stream/promises");
+const { setTimeout: delay } = require("node:timers/promises");
 const { AudioPlayerStatus, createAudioResource, StreamType } = require("@discordjs/voice");
 const { FFmpeg } = require("prism-media");
 
@@ -29,17 +30,68 @@ function normalizeYouTubeUrl(input) {
   return videoId && /^[\w-]{11}$/.test(videoId) ? `https://www.youtube.com/watch?v=${videoId}` : null;
 }
 
-function startMediaProcess(command, args, stdin, signal) {
+class MediaProcessError extends Error {
+  constructor(tool, code, detail) {
+    super(`${tool} (${code ?? "unknown"}): ${detail}`);
+    this.tool = tool;
+    this.code = code;
+  }
+}
+
+function songPlaybackErrorMessage(error) {
+  const message = error?.message ?? "";
+  if (error?.tool === "lavalink") {
+    switch (error.code) {
+      case "config": return "❌ Lavalink 재생 서버 주소와 비밀번호를 설정해 달라냥.";
+      case "auth": return "❌ Lavalink 비밀번호가 맞지 않았다냥.";
+      case "offline": return "❌ Lavalink 재생 서버에 연결하지 못했다냥.";
+      case "voice":
+      case "voice-closed":
+      case "voice-left": return "❌ Lavalink가 디코 음성 채널에 연결하지 못했다냥.";
+      case "source-limited": return "❌ 유튜브가 Lavalink의 요청을 제한했다냥. (로그인 확인 또는 429)";
+      case "no-track": return "❌ 이 영상의 음원을 공개적으로 가져올 수 없었다냥. 다른 공개 영상을 골라라냥.";
+      case "start-timeout": return "❌ Lavalink 재생 준비 시간이 너무 오래 걸렸다냥.";
+      default: return "❌ Lavalink가 유튜브에서 이 영상의 음원을 재생하지 못했다냥.";
+    }
+  }
+  if (["ENOENT", "EACCES", "EPERM"].includes(error?.code) ||
+      /FFmpeg\/avconv not found|python3.*(?:not found|No such file)/i.test(message)) {
+    return "❌ 재생 서버에서 yt-dlp나 FFmpeg를 실행할 수 없었다냥.";
+  }
+  if (error?.tool === "yt-dlp") {
+    if (/confirm you.re not a bot|HTTP Error 429|too many requests/i.test(message)) {
+      return "❌ 유튜브가 재생 서버의 요청을 제한했다냥. (로그인 확인 또는 429)";
+    }
+    if (/Video unavailable|private video|age.restricted|confirm your age|members.only/i.test(message)) {
+      return "❌ 이 영상의 음원을 공개적으로 가져올 수 없었다냥. 다른 공개 영상을 골라라냥.";
+    }
+    if (/HTTP Error 403/i.test(message)) {
+      return "❌ 유튜브가 이 영상의 음원 요청을 거절했다냥. (403)";
+    }
+    if (/failed to resolve|network is unreachable|connection timed out|read timed out/i.test(message)) {
+      return "❌ 재생 서버에서 유튜브에 연결하지 못했다냥.";
+    }
+    return "❌ 유튜브에서 이 영상의 음원을 가져오지 못했다냥.";
+  }
+  if (error?.tool === "ffmpeg") return "❌ 가져온 음원을 디스코드용 소리로 변환하지 못했다냥.";
+  if (message.includes("did not start in time")) return "❌ 재생 준비 시간이 너무 오래 걸렸다냥.";
+  return "❌ 이 영상의 소리를 재생할 수 없었다냥.";
+}
+
+function startMediaProcess(tool, command, args, stdin, signal) {
   const child = spawn(command, args, { stdio: [stdin, "pipe", "pipe"], windowsHide: true, signal });
   let stderr = "";
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-2000); });
 
   const finished = new Promise((resolve, reject) => {
-    child.on("error", reject);
+    child.on("error", (error) => reject(new MediaProcessError(tool, error.code, error.message)));
     child.once("close", (code) => {
       if (code === 0) resolve();
-      else reject(new Error(`${command} exited (${code}): ${stderr.trim()}`));
+      else {
+        const detail = stderr.trim().replace(/(https?:\/\/[^\s'"]+?)\?[^\s'"]+/gi, "$1?[redacted]");
+        reject(new MediaProcessError(tool, code, detail));
+      }
     });
   });
   return { child, finished };
@@ -93,14 +145,14 @@ async function playYouTubeTrack(player, url, sessionSignal, onPlaying) {
   let resource;
 
   try {
-    const source = startMediaProcess(ytDlpCommand, [
+    const source = startMediaProcess("yt-dlp", ytDlpCommand, [
       "--ignore-config", "--no-plugin-dirs", "--no-playlist", "--no-progress",
       "--js-runtimes", `node:${process.execPath}`,
       "--socket-timeout", "12", "--retries", "1", "--fragment-retries", "1",
       ...(isAbsolute(ffmpeg) ? ["--ffmpeg-location", ffmpeg] : []),
       "--format", "bestaudio/best", "--output", "-", "--", url,
     ], "ignore", signal);
-    const encoder = startMediaProcess(ffmpeg, [
+    const encoder = startMediaProcess("ffmpeg", ffmpeg, [
       "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe", "-i", "pipe:0",
       "-vn", "-ac", "2", "-ar", "48000", "-c:a", "libopus", "-b:a", "96k", "-f", "opus", "pipe:1",
     ], "pipe", signal);
@@ -110,16 +162,26 @@ async function playYouTubeTrack(player, url, sessionSignal, onPlaying) {
       await playResource(player, resource, signal, onPlaying);
     }
 
-    await Promise.all([
-      source.finished,
-      encoder.finished,
-      pipeline(source.child.stdout, encoder.child.stdin, { signal }),
-      playEncodedAudio(),
-    ]);
+    try {
+      await Promise.all([
+        source.finished,
+        encoder.finished,
+        pipeline(source.child.stdout, encoder.child.stdin, { signal }),
+        playEncodedAudio(),
+      ]);
+    } catch (error) {
+      if (error?.tool === "yt-dlp" || signal.aborted) throw error;
+      // FFmpeg can see an empty pipe before yt-dlp reports why it closed.
+      const primaryError = await Promise.race([
+        source.finished.then(() => error, (sourceError) => sourceError),
+        delay(500, error, { signal, ref: false }),
+      ]);
+      throw primaryError;
+    }
   } finally {
     controller.abort();
     if (resource && player.state.resource === resource) player.stop(true);
   }
 }
 
-module.exports = { normalizeYouTubeUrl, playYouTubeTrack };
+module.exports = { normalizeYouTubeUrl, playYouTubeTrack, songPlaybackErrorMessage };

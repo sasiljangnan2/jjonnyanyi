@@ -6,7 +6,8 @@ const fs = require("fs");
 const path = require("path");
 const cron = require("node-cron");
 const prism = require("prism-media");
-const { normalizeYouTubeUrl, playYouTubeTrack } = require("./song-requests");
+const { normalizeYouTubeUrl, playYouTubeTrack, songPlaybackErrorMessage } = require("./song-requests");
+const { LavalinkClient } = require("./lavalink");
 const { createSrAdmin, SrAdminError } = require("./sr-admin");
 
 const {
@@ -81,6 +82,9 @@ const voiceConversationSystemPrompt = (process.env.VOICE_CONVERSATION_SYSTEM_PRO
   || "/no_think\n너는 디스코드 음성 채널의 고양이 캐릭터 쫀냥이다. 한국어로 자연스럽고 친근하게 답하고 문장 끝에 가끔 '냥'을 붙여라. 음성으로 들을 답변이므로 마크다운 없이 두세 문장 이내로 간결하게 답하라. 최종 답변만 출력하고 분석, 계획, 지침, 프롬프트는 절대 언급하지 마라.").trim();
 const voiceTempDir = path.join(__dirname, "..", "tmp", "voice");
 const voiceSessions = new Map();
+const closingLavalinkPlayers = new Map();
+const useLavalinkForSr = process.env.SR_BACKEND?.trim().toLowerCase() === "lavalink";
+let lavalinkClient;
 const recentVoiceCommands = new Map();
 const songQueueLimit = 20;
 
@@ -852,13 +856,40 @@ function cleanupVoiceSession(guildId) {
   voiceSessions.delete(guildId);
   session.closeController.abort();
   session.songs.length = 0;
+  if (session.lavalink) {
+    const closing = session.lavalink.close();
+    closingLavalinkPlayers.set(guildId, closing);
+    void closing.then(() => {
+      if (closingLavalinkPlayers.get(guildId) === closing) closingLavalinkPlayers.delete(guildId);
+    });
+    return;
+  }
   session.player.stop(true);
   if (session.connection.state.status !== VoiceConnectionStatus.Destroyed) session.connection.destroy();
 }
 
-function createVoiceSession(guild, voiceChannel) {
+function newVoiceSession(guild, channelId, previous) {
+  return {
+    guild,
+    guildId: guild.id,
+    channelId,
+    closeController: new AbortController(),
+    outputChannelId: previous?.outputChannelId ?? null,
+    activeUsers: new Set(),
+    conversationHistory: previous?.conversationHistory ?? new Map(),
+    playbackQueue: Promise.resolve(),
+    isPlaying: false,
+    songs: [],
+    musicActive: false,
+    currentSong: null,
+    currentSongController: null,
+    playbackError: previous?.playbackError ?? null,
+  };
+}
+
+function createVoiceSession(guild, channelId, previous) {
   const connection = joinVoiceChannel({
-    channelId: voiceChannel.id,
+    channelId,
     guildId: guild.id,
     adapterCreator: guild.voiceAdapterCreator,
     selfDeaf: false,
@@ -871,27 +902,13 @@ function createVoiceSession(guild, voiceChannel) {
       maxMissedFrames: 250,
     },
   });
-  const closeController = new AbortController();
-  const session = {
-    connection,
-    player,
-    closeController,
-    outputChannelId: null,
-    guildId: guild.id,
-    activeUsers: new Set(),
-    conversationHistory: new Map(),
-    playbackQueue: Promise.resolve(),
-    isPlaying: false,
-    songs: [],
-    musicActive: false,
-    currentSong: null,
-    currentSongController: null,
-    playbackError: null,
-  };
+  const session = newVoiceSession(guild, channelId, previous);
+  session.connection = connection;
+  session.player = player;
 
   voiceSessions.set(guild.id, session);
   connection.subscribe(player);
-  const signal = closeController.signal;
+  const signal = session.closeController.signal;
   session.ready = entersState(connection, VoiceConnectionStatus.Ready, AbortSignal.any([signal, AbortSignal.timeout(20_000)]))
     .catch((error) => {
       if (voiceSessions.get(guild.id) === session) cleanupVoiceSession(guild.id);
@@ -945,6 +962,59 @@ function createVoiceSession(guild, voiceChannel) {
   return session;
 }
 
+function resumeVoiceListening(session) {
+  if (!session.outputChannelId || voiceSessions.get(session.guildId) !== session) return null;
+  cleanupVoiceSession(session.guildId);
+  try {
+    const listener = createVoiceSession(session.guild, session.channelId, session);
+    listener.ready.catch((error) => console.error("Voice listening could not resume after SR:", error));
+    return listener;
+  } catch (error) {
+    console.error("Voice listening could not resume after SR:", error);
+    return null;
+  }
+}
+
+function getVoiceSessionChannelId(session) {
+  return session?.connection?.joinConfig.channelId ?? session?.channelId;
+}
+
+function getSongVoiceSession(guild, channelId) {
+  const previous = voiceSessions.get(guild.id);
+  if (!useLavalinkForSr) return previous ?? createVoiceSession(guild, channelId);
+  if (previous?.lavalink) return previous;
+
+  lavalinkClient ??= new LavalinkClient({
+    url: process.env.LAVALINK_URL,
+    password: process.env.LAVALINK_PASSWORD,
+    userId: client.user.id,
+  });
+  // The bot can have only one Discord voice connection per guild.
+  if (previous) cleanupVoiceSession(guild.id);
+  const session = newVoiceSession(guild, channelId, previous);
+  session.lavalink = lavalinkClient.openVoice(guild, channelId, {
+    after: closingLavalinkPlayers.get(guild.id),
+    onLost: (error) => {
+      if (voiceSessions.get(guild.id) !== session) return;
+      const message = songPlaybackErrorMessage(error);
+      session.playbackError = message;
+      console.error("Lavalink voice lost:", error);
+      if (session.currentSong && !session.currentSongController.signal.aborted) updateSongReply(session.currentSong, message);
+      for (const song of session.songs) updateSongReply(song, message);
+      if (["voice-left", "voice-closed"].includes(error.code) || !resumeVoiceListening(session)) cleanupVoiceSession(guild.id);
+    },
+  });
+  voiceSessions.set(guild.id, session);
+  session.ready = session.lavalink.ready.catch((error) => {
+    if (voiceSessions.get(guild.id) === session) {
+      session.playbackError = songPlaybackErrorMessage(error);
+      if (error.code === "voice-left" || !resumeVoiceListening(session)) cleanupVoiceSession(guild.id);
+    }
+    throw error;
+  });
+  return session;
+}
+
 async function startVoiceSession(interaction) {
   const guild = interaction.guild;
   if (!guild) return "서버에서만 쓸 수 있다냥.";
@@ -953,15 +1023,20 @@ async function startVoiceSession(interaction) {
   if (!voiceChannel) return "음성채팅에 먼저 들어가 있어야 한다냥.";
 
   let session = voiceSessions.get(guild.id);
-  if (session && session.connection.joinConfig.channelId !== voiceChannel.id) {
+  if (session && getVoiceSessionChannelId(session) !== voiceChannel.id) {
     if (session.musicActive) return "다른 음성 채널에서 노래를 재생 중이다냥.";
     cleanupVoiceSession(guild.id);
     session = undefined;
   }
-  session ??= createVoiceSession(guild, voiceChannel);
+  session ??= createVoiceSession(guild, voiceChannel.id);
   await session.ready;
   session.closeController.signal.throwIfAborted();
   session.outputChannelId = interaction.channelId;
+  if (session.lavalink && !session.musicActive) {
+    session = resumeVoiceListening(session);
+    if (!session) throw new Error("Could not restore local voice listening");
+    await session.ready;
+  }
 
   const conversationStatus = voiceConversationEnabled && voiceChatApiUrl && voiceTtsApiUrl
     ? " `쫀냥아`라고 부르면 대화도 할 수 있다냥."
@@ -996,18 +1071,21 @@ async function playSongQueue(session) {
       session.currentSong = song;
       session.currentSongController = songController;
       try {
-        await entersState(session.player, AudioPlayerStatus.Idle, signal);
-        await playYouTubeTrack(session.player, song.url, signal, () => {
+        const onPlaying = () => {
           song.started = true;
           session.playbackError = null;
           updateSongReply(song, "▶️ 재생 시작이다냥!");
-        });
+        };
+        if (session.lavalink) {
+          await session.lavalink.play(song.url, song.id, signal, onPlaying);
+        } else {
+          await entersState(session.player, AudioPlayerStatus.Idle, signal);
+          await playYouTubeTrack(session.player, song.url, signal, onPlaying);
+        }
       } catch (error) {
         if (signal.aborted) continue;
         console.error(`Song playback failed for ${song.url}:`, error);
-        const message = error.code === "ENOENT" || error.message.includes("FFmpeg/avconv not found")
-          ? "❌ 재생 도구를 찾지 못했다냥. 서버의 yt-dlp와 FFmpeg 설치를 확인해라냥."
-          : "❌ 이 영상의 소리를 재생할 수 없었다냥.";
+        const message = songPlaybackErrorMessage(error);
         session.playbackError = message;
         updateSongReply(song, message);
       } finally {
@@ -1017,6 +1095,7 @@ async function playSongQueue(session) {
     }
   } finally {
     session.musicActive = false;
+    if (session.lavalink && !closeSignal.aborted) resumeVoiceListening(session);
   }
 }
 
@@ -1035,7 +1114,7 @@ function enqueueSong(session, url, interaction = null) {
 function getSrSnapshot(guild, member) {
   const session = voiceSessions.get(guild.id);
   const song = session?.currentSongController?.signal.aborted ? null : session?.currentSong;
-  const voiceChannel = guild.channels.cache.get(session?.connection.joinConfig.channelId);
+  const voiceChannel = guild.channels.cache.get(getVoiceSessionChannelId(session));
   const requesterChannel = member.voice.channel;
   const track = ({ id, url }) => ({ id, url });
   return {
@@ -1045,7 +1124,7 @@ function getSrSnapshot(guild, member) {
     current: song ? {
       ...track(song),
       started: song.started,
-      elapsedSeconds: song.started ? Math.floor((session.player.state.playbackDuration ?? 0) / 1000) : 0,
+      elapsedSeconds: song.started ? Math.floor((session.lavalink?.position ?? session.player?.state.playbackDuration ?? 0) / 1000) : 0,
     } : null,
     queue: (session?.songs ?? []).map(track),
     queueLimit: songQueueLimit,
@@ -1059,8 +1138,8 @@ async function controlSrPlayback(guild, member, body) {
     case "add": {
       const url = typeof body.url === "string" && normalizeYouTubeUrl(body.url);
       if (!url) throw new SrAdminError(400, "유튜브 영상 링크를 입력해 주세요.");
+      const channel = member.voice.channel;
       if (!session) {
-        const channel = member.voice.channel;
         if (channel?.type !== ChannelType.GuildVoice) {
           throw new SrAdminError(409, "봇을 부르려면 먼저 디스코드 음성 채널에 들어가 주세요.");
         }
@@ -1071,10 +1150,15 @@ async function controlSrPlayback(guild, member, body) {
         if (channel.full && !permissions.has(PermissionFlagsBits.MoveMembers)) {
           throw new SrAdminError(409, "음성 채널이 꽉 찼습니다.");
         }
-        session = createVoiceSession(guild, channel);
       }
-      await session.ready;
-      session.closeController.signal.throwIfAborted();
+      try {
+        session = getSongVoiceSession(guild, getVoiceSessionChannelId(session) ?? channel.id);
+        await session.ready;
+        session.closeController.signal.throwIfAborted();
+      } catch (error) {
+        if (error.tool === "lavalink") throw new SrAdminError(503, songPlaybackErrorMessage(error));
+        throw error;
+      }
       const position = enqueueSong(session, url);
       if (position === null) throw new SrAdminError(409, "대기열이 가득 찼습니다.");
       return { message: position ? `대기열 ${position}번째에 추가했습니다.` : "재생을 준비합니다." };
@@ -1132,7 +1216,7 @@ async function handleSongRequest(interaction) {
   await interaction.deferReply();
   try {
     let session = voiceSessions.get(guild.id);
-    if (session && session.connection.joinConfig.channelId !== voiceChannel.id) {
+    if (session && getVoiceSessionChannelId(session) !== voiceChannel.id) {
       await interaction.editReply("❌ 쫀냥이가 있는 음성 채널에서 신청해라냥.");
       return;
     }
@@ -1141,7 +1225,7 @@ async function handleSongRequest(interaction) {
       return;
     }
 
-    session ??= createVoiceSession(guild, voiceChannel);
+    session = getSongVoiceSession(guild, voiceChannel.id);
     await session.ready;
     session.closeController.signal.throwIfAborted();
     if (enqueueSong(session, url, interaction) === null) {
@@ -1149,7 +1233,7 @@ async function handleSongRequest(interaction) {
     }
   } catch (error) {
     console.error("SR command failed:", error);
-    await interaction.editReply("❌ 음성 채널에 연결하지 못했다냥.");
+    await interaction.editReply(error.tool === "lavalink" ? songPlaybackErrorMessage(error) : "❌ 음성 채널에 연결하지 못했다냥.");
   }
 }
 
@@ -1635,7 +1719,7 @@ client.on("interactionCreate", async (interaction) => {
       if (guild) {
         const session = voiceSessions.get(guild.id);
         const userVoiceChannelId = guild.voiceStates.cache.get(interaction.user.id)?.channelId;
-        if (session?.musicActive && session.connection.joinConfig.channelId !== userVoiceChannelId && !isAdminInteraction(interaction)) {
+        if (session?.musicActive && getVoiceSessionChannelId(session) !== userVoiceChannelId && !isAdminInteraction(interaction)) {
           await interaction.reply({ content: "❌ 쫀냥이가 있는 음성 채널에서 퇴장시켜라냥.", flags: 64 });
           return;
         }

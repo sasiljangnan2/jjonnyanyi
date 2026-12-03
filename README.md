@@ -45,6 +45,28 @@
   [yt-dlp 공식 실행 파일](https://github.com/yt-dlp/yt-dlp/releases/latest)을 PATH에 추가하거나
   `YTDLP_PATH`에 실행 파일의 전체 경로를 지정한다.
 
+### Railway에서 Lavalink로 재생하기 (선택)
+
+기본 재생 방식은 `yt-dlp`다. Lavalink를 켜도 `/sr` 명령, 대기열, 웹 관리 화면은 같다.
+음성인식을 사용 중이었다면 음악 재생 동안만 음성 연결을 넘기고 대기열이 끝나면 이어서 듣는다.
+음악 재생에는 PC와 ngrok이 필요 없지만, 기존 Whisper/Ollama 음성인식 설정은 별개다.
+
+1. 봇과 같은 Railway 프로젝트의 **같은 환경**에 `lavalink`라는 빈 서비스를 추가한다.
+   같은 GitHub 저장소를 연결하고 새 서비스의 **Root Directory**를 `/lavalink`로 지정한다.
+   해당 디렉터리의 Dockerfile이 Lavalink와 유튜브 플러그인을 구성한다. 공개 도메인은 만들지 않는다.
+2. `lavalink` 서비스 Variables에 `LAVALINK_SERVER_PASSWORD`를 추가하고 직접 만든 긴 임의 비밀번호를 넣어 배포한다.
+3. 기존 봇 서비스 Variables에 아래 값을 추가한 뒤 봇을 재배포한다. 서비스 이름을 다르게 정했다면 두 참조의 `lavalink`도 바꾼다.
+
+   ```dotenv
+   SR_BACKEND=lavalink
+   LAVALINK_URL=http://${{lavalink.RAILWAY_PRIVATE_DOMAIN}}:2333
+   LAVALINK_PASSWORD=${{lavalink.LAVALINK_SERVER_PASSWORD}}
+   ```
+
+4. 음성방에서 `/sr`로 유튜브 링크를 신청하고 듣기, 다음 곡, 관리 화면의 건너뛰기·정지를 확인한다.
+   Lavalink에서도 유튜브가 서버 요청을 거절할 수 있다. 연결에 실패하거나 원래 방식으로 돌아가려면
+   `SR_BACKEND=ytdlp`로 바꾸고 봇을 재배포한다.
+
 ### 웹 관리
 
 Railway 서비스에 공개 도메인(`*.up.railway.app`)이 있으면 서버 관리자가
