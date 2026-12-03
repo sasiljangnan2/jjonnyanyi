@@ -1099,7 +1099,7 @@ async function playSongQueue(session) {
           updateSongReply(song, "▶️ 재생 시작이다냥!");
           void applySrTitlePenalty(session.guild, song, title, signal).then((applied) => {
             if (applied && session.currentSong === song && !signal.aborted) {
-              updateSongReply(song, "▶️ 재생 시작이다냥!\n⚖️ 제목에 `케인`이 들어 있어서 신청자는 꽝 5분이다냥!");
+              updateSongReply(song, "▶️ 재생 시작이다냥!\n😾 감히 케인 영상을 신청해?! 넌 5분간 유배다냥!");
             }
           }).catch((error) => console.error("Failed to apply SR title penalty:", error));
         };

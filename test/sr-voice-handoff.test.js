@@ -162,7 +162,7 @@ test("a 케인 SR title grants the requester a single five-minute role once play
   bot.tracks[0].begin();
   await flush();
   assert.deepEqual(bot.grants, [{ userId: "user-1", roleId: "lose-role" }]);
-  assert.match(bot.replies.at(-1), /신청자는 꽝 5분/);
+  assert.ok(bot.replies.at(-1).includes("감히 케인 영상을 신청해?! 넌 5분간 유배다냥!"));
   assert.equal(bot.timers.size, 1);
   const [removal] = bot.timers.values();
   assert.equal(removal.ms, 5 * 60 * 1000);
